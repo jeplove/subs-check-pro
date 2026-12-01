@@ -63,8 +63,13 @@ proxy-server-nameserver-policy:
   +.github.com: 223.5.5.5
   +.githubusercontent.com: 223.5.5.5
 
-# 超时时间(毫秒)(节点的最大延迟)，主要影响测活任务
+# 测活请求超时时间(毫秒)
 timeout: 6000
+
+# 最大允许节点测活延迟（毫秒）
+# 高并发检测，测量延迟可能受网络负载和请求排队影响，不建议设置过于严格
+# 默认 0：不限制；大于 0 时仅保留延迟严格小于阈值的节点
+max-latency: 0
 
 # 并发线程数，用于未设置测活、测速、媒体解锁检测时，自动计算并发数的基准
 # 主要影响获取订阅任务，超过100会设置为100
@@ -176,6 +181,14 @@ sub-store-port: ':8299'
 # {建议设置}：首次运行如未设置将自动生成随机路径
 # sub-store-path: '/path'
 sub-store-path: ''
+
+# Sub-Store 公网访问入口（可选）。设置后，WebUI 首页入口和分享链接优先使用此地址。
+# 仅填写 http(s)://主机:端口，可带路径前缀；不要填写查询参数或 URL 片段。
+# 也可在配置文件留空，通过环境变量 SUB_STORE_PUBLIC_URL 设置。
+# 若使用非标端口或子路径前缀，可按需加上端口，例如：
+# sub-store-public-url: 'https://example.com:8443/substore'
+# 标准 443/80 端口反代或 Cloudflare Tunnel（无需写端口）
+sub-store-public-url: ''
 
 # 覆写订阅的url，这个的作用是生成带指定规则的mihomo/clash.meta订阅链接
 # 防止网络不好，所以现在内置，依赖:8199端口
@@ -369,7 +382,6 @@ apprise-api-server: 'https://apprise-phi-sepia.vercel.app/notify'
 # QQ邮箱：mailto://{QQ号}:{邮箱授权码}@qq.com
 # 邮箱授权码：设置-账号-POP3/IMAP/SMTP/Exchange/CardDAV/CalDAV服务-开通-继续获取授权码
 # 访问 https://sinspired.github.io/apprise_vercel 查看设置 3分钟搞定通知渠道 教程
-# 访问 https://apprise.linkpc.dpdns.org 测试通知渠道是否正确
 recipient-url:
 # - 'bark://api.day.app/xxxxxxxxxxxxxxx'
 # - 'ntfy://mytopic'

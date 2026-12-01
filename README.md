@@ -31,6 +31,7 @@ High-performance proxy subscription checker.
 - [x] 🕒 [保存并加载历次可用节点](https://github.com/sinspired/subs-check-pro/wiki/Features-Details)
 - [x] 📊 [统计订阅链接总数、可用节点数量、成功率](https://github.com/sinspired/subs-check-pro/wiki/Features-Details)
 - [x] 🚦 [自动检测本地代理环境](https://github.com/sinspired/subs-check-pro/wiki/System-Proxy)
+- [x] ⏱️ 支持测活 HTTP 响应延迟上限筛选
 - [x] 🎁 [自动检查更新，无缝升级新版本](https://github.com/sinspired/subs-check-pro/wiki/Features-Details)
 - [x] 📦 [自动生成开箱即用的 sing-box 配置](https://github.com/sinspired/subs-check-pro/wiki/Subscriptions)
 - [x] 🔒 [优化文件分享，支持分享码](https://github.com/sinspired/subs-check-pro/wiki/File-Service)
@@ -246,9 +247,46 @@ speed-test-url: https://custom-domain/speedtest?bytes=1073741824
 
 </details>
 
+## 🧠 内存监控与问题排查（可选）
+
+默认关闭。发现内存占用异常时，可在启动程序前设置环境变量 `SUB_CHECK_MEM_MONITOR` 开启。
+
+| 设置值  | 日志内容                                                     |
+| ------- | ------------------------------------------------------------ |
+| `1`     | 普通监控：应用内存、Go 堆；每 30 秒及每轮检测清理前后记录。  |
+| `debug` | 详细诊断：在普通监控基础上，增加 Go Runtime 和系统内存明细。 |
+
+Linux / macOS：
+
+```bash
+SUB_CHECK_MEM_MONITOR=1 ./subs-check-pro -f ./config/config.yaml
+```
+
+Windows PowerShell：
+
+```powershell
+$env:SUB_CHECK_MEM_MONITOR = "1"
+.\subs-check-pro.exe -f .\config\config.yaml
+```
+
+需要详细信息时，把 `1` 改为 `debug`
+
 ## ⚙️ Cloudflare Tunnel 外网访问
 
 完整配置请见 Wiki：[Cloudflare Tunnel](https://github.com/sinspired/subs-check-pro/wiki/Cloudflare-Tunnel)
+
+### 🌐 Sub-Store 公网入口可选配置
+
+自建部署需要使用独立公网地址时，可通过配置项 `sub-store-public-url` 指定 Sub-Store 公网基础地址。WebUI 首页入口和订阅分享链接将优先使用该地址；未配置时继续使用原有自动探测逻辑。
+
+```yaml
+# 标准 443/80 端口反代或 Cloudflare Tunnel（无需写端口）
+sub-store-public-url: 'https://sub.example.com'
+# 若使用非标端口或子路径前缀，可按需加上，例如：
+# sub-store-public-url: 'https://example.com:8443/substore'
+```
+
+也可通过环境变量 `SUB_STORE_PUBLIC_URL` 设置。支持 HTTP(S) 地址及路径前缀，不接受 URL 查询参数或片段。该配置不会写入任何固定域名或个人服务器地址。
 
 ## 🔔 通知渠道配置
 

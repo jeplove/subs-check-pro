@@ -108,6 +108,12 @@ const (
 // 全局锁防止 save 包并发推送和前端修改并发写冲突
 var subStoreMu sync.Mutex
 
+// 记录最近一次完整同步过 mihomo/singbox 的配置签名，避免每次检测重复推未变更的规则文件
+var (
+	lastFilesSyncMu  sync.Mutex
+	lastFilesSyncSig string
+)
+
 // 全局运行时变量
 var (
 	IsGithubProxy   bool
@@ -888,7 +894,10 @@ func createResource(endpoint string, data any, name string) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusCreated {
 		return fmt.Errorf("创建 %s 失败，状态码: %d", name, resp.StatusCode)
 	}
@@ -914,7 +923,10 @@ func syncResource(endpoint string, data any, name string) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("同步 %s 失败，状态码: %d", name, resp.StatusCode)
 	}
@@ -1021,10 +1033,47 @@ func (f file) syncSubStoreFile() error {
 
 // 入口
 
+func buildFilesSyncSignature() string {
+	InitSingboxVersion()
+	c := config.GlobalConfig
+	return strings.Join([]string{
+		c.ListenPort,
+		c.SubStorePort,
+		c.SubStorePath,
+		c.GithubProxy,
+		c.MihomoOverwriteURL,
+		c.SingboxLatest.Version, c.SingboxLatest.JS, c.SingboxLatest.JSON,
+		c.SingboxExtra.Version, c.SingboxExtra.JS, c.SingboxExtra.JSON,
+	}, "|")
+}
+
 // SyncSubStore 同步 Sub-Store 全部订阅
-// 执行检测完毕后如果有新节点，无脑进行四个维度的全量推送
+// 若 mihomo / singbox 文件已存在且配置未变更，本轮仅同步 sub，避免冗余 HTTP 与 JS 重载。
 func SyncSubStore(yamlData []byte) {
-	SyncSubStorePartial(yamlData, true, true, true, true)
+	store := currentLoonStore.Load()
+	if store == nil {
+		SyncSubStorePartial(yamlData, true, true, true, true)
+		return
+	}
+
+	curSig := buildFilesSyncSignature()
+	lastFilesSyncMu.Lock()
+	sigMatched := lastFilesSyncSig == curSig
+	lastFilesSyncMu.Unlock()
+
+	needMihomo := !sigMatched || !store.HasFile(MihomoName)
+	needSbLatest := !sigMatched || !store.HasFile(SingboxName+"-"+LatestSingboxVersion)
+	needSbOld := !sigMatched || !store.HasFile(SingboxName+"-"+ExtraSingboxVersion)
+
+	SyncSubStorePartial(yamlData, true, needMihomo, needSbLatest, needSbOld)
+
+	if store.HasFile(MihomoName) &&
+		store.HasFile(SingboxName+"-"+LatestSingboxVersion) &&
+		store.HasFile(SingboxName+"-"+ExtraSingboxVersion) {
+		lastFilesSyncMu.Lock()
+		lastFilesSyncSig = curSig
+		lastFilesSyncMu.Unlock()
+	}
 }
 
 // 判断是否需要做耗时的 GetGhProxy 探活
@@ -1050,74 +1099,83 @@ func needGhProxy(doSub, doMihomo, doSbLatest, doSbOld bool) bool {
 
 // SyncSubStorePartial 按需精准同步指定的配置 (供 API 调用)
 func SyncSubStorePartial(yamlData []byte, doSub, doMihomo, doSbLatest, doSbOld bool) {
-	subStoreMu.Lock()
-	defer subStoreMu.Unlock()
+	subOK := !doSub
+	func() {
+		subStoreMu.Lock()
+		defer subStoreMu.Unlock()
 
-	// 只有涉及到这几者才做耗时的 GetGhProxy 探活
-	if needGhProxy(doSub, doMihomo, doSbLatest, doSbOld) {
-		IsGithubProxy = utils.GetGhProxy()
-	}
-
-	// 调试时等待 node 启动
-	if os.Getenv("SUB_CHECK_SKIP") != "" && config.GlobalConfig.SubStorePort != "" {
-		time.Sleep(time.Second * 1)
-	}
-
-	// 构建订阅流量信息 URL
-	listenPort := strings.TrimSpace(config.GlobalConfig.ListenPort)
-	if listenPort == "" {
-		listenPort = "8199"
-	}
-	listenPort = strings.TrimPrefix(listenPort, ":")
-	SubUserInfoURL = fmt.Sprintf("http://127.0.0.1:%s%s#noCache", listenPort, SubInfoPath)
-
-	config.GlobalConfig.SubStorePort = formatPort(config.GlobalConfig.SubStorePort)
-	BaseURL = fmt.Sprintf("http://127.0.0.1%s", config.GlobalConfig.SubStorePort)
-	if p := config.GlobalConfig.SubStorePath; p != "" {
-		if !strings.HasPrefix(p, "/") {
-			config.GlobalConfig.SubStorePath = "/" + p
+		// 只有涉及到这几者才做耗时的 GetGhProxy 探活
+		if needGhProxy(doSub, doMihomo, doSbLatest, doSbOld) {
+			IsGithubProxy = utils.GetGhProxy()
 		}
-		BaseURL += config.GlobalConfig.SubStorePath
-	}
 
-	// --- 1. sub ---
-	if doSub {
-		defaultSub := newDefaultSub(yamlData)
-		if err := syncSub(defaultSub); err != nil {
-			slog.Error("同步订阅失败", "name", defaultSub.Name, "error", err)
-			return
+		// 调试时等待 node 启动
+		if os.Getenv("SUB_CHECK_SKIP") != "" && config.GlobalConfig.SubStorePort != "" {
+			time.Sleep(time.Second * 1)
 		}
-		slog.Info("Sub-Store 订阅已同步", "name", defaultSub.Name)
-	}
 
-	// --- 2. mihomo ---
-	if doMihomo {
-		if err := newMihomoFile().syncSubStoreFile(); err != nil {
-			slog.Warn("mihomo 订阅同步失败", "error", err)
+		// 构建订阅流量信息 URL
+		listenPort := strings.TrimSpace(config.GlobalConfig.ListenPort)
+		if listenPort == "" {
+			listenPort = "8199"
 		}
-	}
+		listenPort = strings.TrimPrefix(listenPort, ":")
+		SubUserInfoURL = fmt.Sprintf("http://127.0.0.1:%s%s#noCache", listenPort, SubInfoPath)
 
-	// --- 3. singbox ---
-	if doSbLatest || doSbOld {
-		InitSingboxVersion()
-	}
-
-	if doSbLatest {
-		if err := processSingboxFile(&config.GlobalConfig.SingboxLatest, latestSingboxJS, latestSingboxJSON, LatestSingboxVersion); err != nil {
-			name := SingboxName + "-" + LatestSingboxVersion
-			slog.Warn(name+"订阅同步失败", "error", err)
+		config.GlobalConfig.SubStorePort = formatPort(config.GlobalConfig.SubStorePort)
+		BaseURL = fmt.Sprintf("http://127.0.0.1%s", config.GlobalConfig.SubStorePort)
+		if p := config.GlobalConfig.SubStorePath; p != "" {
+			if !strings.HasPrefix(p, "/") {
+				config.GlobalConfig.SubStorePath = "/" + p
+			}
+			BaseURL += config.GlobalConfig.SubStorePath
 		}
-	}
 
-	if doSbOld {
-		if err := processSingboxFile(&config.GlobalConfig.SingboxExtra, ExtraSingboxJS, ExtraSingboxJSON, ExtraSingboxVersion); err != nil {
-			name := SingboxName + "-" + ExtraSingboxVersion
-			slog.Warn(name+"订阅同步失败", "error", err)
+		// --- 1. sub ---
+		if doSub {
+			defaultSub := newDefaultSub(yamlData)
+			if err := syncSub(defaultSub); err != nil {
+				slog.Error("同步订阅失败", "name", defaultSub.Name, "error", err)
+				return
+			}
+			subOK = true
+			slog.Info("Sub-Store 订阅已同步", "name", defaultSub.Name)
 		}
-	}
 
-	if doSub || doMihomo || doSbLatest || doSbOld {
-		slog.Info("Sub-Store 同步完成")
+		// --- 2. mihomo ---
+		if doMihomo {
+			if err := newMihomoFile().syncSubStoreFile(); err != nil {
+				slog.Warn("mihomo 订阅同步失败", "error", err)
+			}
+		}
+
+		// --- 3. singbox ---
+		if doSbLatest || doSbOld {
+			InitSingboxVersion()
+		}
+
+		if doSbLatest {
+			if err := processSingboxFile(&config.GlobalConfig.SingboxLatest, latestSingboxJS, latestSingboxJSON, LatestSingboxVersion); err != nil {
+				name := SingboxName + "-" + LatestSingboxVersion
+				slog.Warn(name+"订阅同步失败", "error", err)
+			}
+		}
+
+		if doSbOld {
+			if err := processSingboxFile(&config.GlobalConfig.SingboxExtra, ExtraSingboxJS, ExtraSingboxJSON, ExtraSingboxVersion); err != nil {
+				name := SingboxName + "-" + ExtraSingboxVersion
+				slog.Warn(name+"订阅同步失败", "error", err)
+			}
+		}
+
+		if doSub || doMihomo || doSbLatest || doSbOld {
+			slog.Info("Sub-Store 同步完成")
+		}
+	}()
+
+	// 解锁后立即后台预热 ProduceCron 配置的目标，使测速更新后首访即命中热缓存
+	if subOK && (doSub || doMihomo || doSbLatest || doSbOld) {
+		TriggerSubStoreProduceWarmup()
 	}
 }
 

@@ -23,11 +23,13 @@ import (
 var inlineNoCacheURLPattern = regexp.MustCompile(`https?://[^\s"'` + "`" + `<>]+`)
 
 type storeNoCacheInfo struct {
-	urls        map[string]struct{}
-	uas         []string
-	subNoCache  map[string]bool
-	colNoCache  map[string]bool
-	fileNoCache map[string]bool
+	urls             map[string]struct{}
+	uas              []string
+	subNoCache       map[string]bool
+	colNoCache       map[string]bool
+	fileNoCache      map[string]bool
+	fileNames        map[string]bool
+	hasPassThroughUA bool
 }
 
 type LoonKVStore struct {
@@ -44,6 +46,7 @@ type LoonKVStore struct {
 	saveMu    sync.Mutex
 
 	configVersion atomic.Uint64
+	cacheVersion  atomic.Uint64
 
 	noCacheMu    sync.RWMutex
 	noCacheVer   uint64
@@ -63,6 +66,7 @@ func NewLoonKVStore(mainPath string) (*LoonKVStore, error) {
 		urlUAs:    make(map[string]map[string]struct{}),
 	}
 	s.configVersion.Store(1)
+	s.cacheVersion.Store(1)
 
 	if err := os.MkdirAll(filepath.Dir(mainPath), 0o755); err != nil {
 		return nil, fmt.Errorf("创建持久化存储目录失败: %w", err)
@@ -85,6 +89,36 @@ func NewLoonKVStore(mainPath string) (*LoonKVStore, error) {
 }
 
 func (s *LoonKVStore) ConfigVersion() uint64 {
+	return s.configVersion.Load()
+}
+
+func (s *LoonKVStore) CacheVersion() uint64 {
+	return s.cacheVersion.Load()
+}
+
+// SyncMainModTime 仅做一次轻量 os.Stat 检查磁盘外部修改，避免无变更时全量重读解析。
+func (s *LoonKVStore) SyncMainModTime() uint64 {
+	info, err := os.Stat(s.mainPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			s.mu.Lock()
+			changed := s.hasMain
+			s.mainData = ""
+			s.hasMain = false
+			s.mainModTime = time.Time{}
+			s.mu.Unlock()
+			if changed {
+				return s.configVersion.Add(1)
+			}
+		}
+		return s.configVersion.Load()
+	}
+	s.mu.RLock()
+	same := s.hasMain && info.ModTime().Equal(s.mainModTime)
+	s.mu.RUnlock()
+	if !same {
+		_ = s.Read("sub-store")
+	}
 	return s.configVersion.Load()
 }
 
@@ -153,14 +187,10 @@ func (s *LoonKVStore) Write(value *string, key string) bool {
 		}
 
 		content := *value
-		var obj any
-		if err := json.Unmarshal([]byte(content), &obj); err == nil {
+		if len(content) <= 256<<10 {
 			var buf bytes.Buffer
-			enc := json.NewEncoder(&buf)
-			enc.SetEscapeHTML(false)
-			enc.SetIndent("", "  ")
-			if err := enc.Encode(obj); err == nil {
-				content = strings.TrimSuffix(buf.String(), "\n")
+			if json.Indent(&buf, []byte(content), "", "  ") == nil {
+				content = buf.String()
 			}
 		}
 
@@ -195,6 +225,7 @@ func (s *LoonKVStore) Write(value *string, key string) bool {
 		s.cacheData[key] = *value
 	}
 	s.mu.Unlock()
+	s.cacheVersion.Add(1)
 
 	s.scheduleCacheSave()
 	return true
@@ -288,6 +319,10 @@ func (s *LoonKVStore) NoCacheSnapshot() storeNoCacheInfo {
 	return info
 }
 
+func (s *LoonKVStore) HasPassThroughUA() bool {
+	return s.NoCacheSnapshot().hasPassThroughUA
+}
+
 func (s *LoonKVStore) TargetHasNoCache(strippedPath string) bool {
 	info := s.NoCacheSnapshot()
 
@@ -346,12 +381,18 @@ func (s *LoonKVStore) TargetHasNoCache(strippedPath string) bool {
 	return false
 }
 
+func (s *LoonKVStore) HasFile(name string) bool {
+	info := s.NoCacheSnapshot()
+	return info.fileNames[name]
+}
+
 func buildStoreNoCacheInfo(raw string) storeNoCacheInfo {
 	info := storeNoCacheInfo{
 		urls:        make(map[string]struct{}),
 		subNoCache:  make(map[string]bool),
 		colNoCache:  make(map[string]bool),
 		fileNoCache: make(map[string]bool),
+		fileNames:   make(map[string]bool),
 	}
 	if strings.TrimSpace(raw) == "" {
 		return info
@@ -363,16 +404,46 @@ func buildStoreNoCacheInfo(raw string) storeNoCacheInfo {
 	}
 
 	uaSet := make(map[string]struct{})
+	var rawGithubProxy, githubProxy string
+	if settings, ok := root["settings"].(map[string]any); ok {
+		if dua, ok := settings["defaultUserAgent"].(string); ok {
+			if trimmed := strings.TrimSpace(dua); trimmed != "" {
+				uaSet[trimmed] = struct{}{}
+			}
+		}
+		if dfua, ok := settings["defaultFlowUserAgent"].(string); ok {
+			if trimmed := strings.TrimSpace(dfua); trimmed != "" {
+				uaSet[trimmed] = struct{}{}
+			}
+		}
+		if gp, ok := settings["githubProxy"].(string); ok {
+			rawGithubProxy = strings.TrimSpace(gp)
+			githubProxy = strings.TrimRight(rawGithubProxy, "/")
+		}
+	}
 
+	noCacheSubTags := make(map[string]bool)
 	if subs, ok := root["subs"].([]any); ok {
 		for _, item := range subs {
 			m, ok := item.(map[string]any)
 			if !ok {
 				continue
 			}
+			if ptua, ok := m["passThroughUA"].(bool); ok && ptua {
+				info.hasPassThroughUA = true
+			}
 			hasNC := collectNoCacheFromAny(m, info.urls, uaSet)
-			if name, _ := m["name"].(string); name != "" && hasNC {
-				info.subNoCache[name] = true
+			if hasNC {
+				if name, _ := m["name"].(string); name != "" {
+					info.subNoCache[name] = true
+				}
+				if tags, ok := m["tag"].([]any); ok {
+					for _, t := range tags {
+						if ts, ok := t.(string); ok && ts != "" {
+							noCacheSubTags[ts] = true
+						}
+					}
+				}
 			}
 		}
 	}
@@ -388,6 +459,16 @@ func buildStoreNoCacheInfo(raw string) storeNoCacheInfo {
 				if subNames, ok := m["subscriptions"].([]any); ok {
 					for _, sn := range subNames {
 						if name, ok := sn.(string); ok && info.subNoCache[name] {
+							hasNC = true
+							break
+						}
+					}
+				}
+			}
+			if !hasNC && len(noCacheSubTags) > 0 {
+				if subTags, ok := m["subscriptionTags"].([]any); ok {
+					for _, st := range subTags {
+						if ts, ok := st.(string); ok && noCacheSubTags[ts] {
 							hasNC = true
 							break
 						}
@@ -454,9 +535,44 @@ func buildStoreNoCacheInfo(raw string) storeNoCacheInfo {
 					}
 				}
 			}
-			if name, _ := m["name"].(string); name != "" && hasNC {
-				info.fileNoCache[name] = true
+			if name, _ := m["name"].(string); name != "" {
+				info.fileNames[name] = true
+				if hasNC {
+					info.fileNoCache[name] = true
+				}
 			}
+		}
+	}
+
+	if len(info.urls) > 0 {
+		expanded := make([]string, 0, len(info.urls)*3)
+		for u := range info.urls {
+			if githubProxy != "" &&
+				(strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")) &&
+				!strings.HasPrefix(u, githubProxy+"/") {
+				expanded = append(expanded, githubProxy+"/"+u)
+				if rawGithubProxy != githubProxy {
+					expanded = append(expanded, rawGithubProxy+"/"+u)
+				}
+			}
+			if len(u) > 8 {
+				for _, scheme := range []string{"https://", "http://"} {
+					if idx := strings.Index(u[8:], scheme); idx > 0 {
+						inner := u[8+idx:]
+						expanded = append(expanded, inner)
+						if githubProxy != "" && !strings.HasPrefix(inner, githubProxy+"/") {
+							expanded = append(expanded, githubProxy+"/"+inner)
+							if rawGithubProxy != githubProxy {
+								expanded = append(expanded, rawGithubProxy+"/"+inner)
+							}
+						}
+						break
+					}
+				}
+			}
+		}
+		for _, eu := range expanded {
+			info.urls[eu] = struct{}{}
 		}
 	}
 
@@ -610,7 +726,8 @@ func collectNoCacheFromAny(v any, urls map[string]struct{}, uas map[string]struc
 		}
 
 		for k, subVal := range val {
-			if k == "ua" || k == "noCache" || k == "url" || k == "content" {
+			if k == "ua" || k == "noCache" || k == "url" || k == "content" ||
+				strings.EqualFold(k, "subUserinfo") || strings.EqualFold(k, "subInfoUrl") {
 				continue
 			}
 			if collectNoCacheFromAny(subVal, urls, uas) {

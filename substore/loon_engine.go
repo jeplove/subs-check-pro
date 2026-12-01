@@ -27,6 +27,7 @@ import (
 
 	"github.com/buke/quickjs-go"
 	"github.com/goccy/go-json"
+	"github.com/goccy/go-yaml"
 	"github.com/sinspired/subs-check-pro/v3/config"
 	"github.com/sinspired/subs-check-pro/v3/utils"
 )
@@ -66,7 +67,6 @@ func (t *netTiming) trace() *httptrace.ClientTrace {
 }
 
 type LoonEngine struct {
-	scriptSrc  string
 	store      *LoonKVStore
 	scriptTag  string
 	timeout    time.Duration
@@ -77,6 +77,7 @@ type LoonEngine struct {
 	defaultUAs       []string
 	bannerPrinted    atomic.Bool
 	subStoreBytecode []byte
+	isSubStoreApp    bool
 }
 
 type loonResult struct {
@@ -93,37 +94,403 @@ type jsTask struct {
 	failCh   chan error
 }
 
-var (
-	jsPoolOnce sync.Once
-	jsTaskCh   chan jsTask
-)
-
-// 全局常驻固定 OS 线程 Worker 池：避免并发峰值引发 OOM，同时不随 UpdateEngine 泄漏协程
-func initJSPool() {
-	jsPoolOnce.Do(func() {
-		workers := max(4, min(runtime.NumCPU(), 8))
-		if runtime.GOOS == "android" {
-			workers = max(2, min(runtime.NumCPU(), 4))
-		}
-		jsTaskCh = make(chan jsTask, workers*4)
-		for range workers {
-			go jsWorkerLoop()
-		}
-	})
+type activeReqState struct {
+	runCtx             context.Context
+	stopped            atomic.Bool
+	doneCh             chan<- loonResult
+	sourceTag          string
+	globalNoCache      bool
+	noCacheURLs        map[string]struct{}
+	extraUASet         map[string]struct{}
+	maskedCacheEntries map[string]map[string]json.RawMessage
+	selfCacheWrites    atomic.Uint64
+	timersMu           sync.Mutex
+	goTimers           map[string]*time.Timer
+	yamlComments       yaml.CommentMap
 }
 
-func jsWorkerLoop() {
-	// 常驻绑定固定 OS 线程，满足 QuickJS 栈边界检测且消除线程反复销毁创建开销
-	runtime.LockOSThread()
-	for task := range jsTaskCh {
-		if task.execCtx.Err() != nil {
-			select {
-			case task.failCh <- task.execCtx.Err():
-			default:
+func (s *activeReqState) clearTimers() {
+	s.timersMu.Lock()
+	for _, t := range s.goTimers {
+		t.Stop()
+	}
+	clear(s.goTimers)
+	s.timersMu.Unlock()
+}
+
+type workerRuntime struct {
+	engine         *LoonEngine
+	rt             *quickjs.Runtime
+	ctx            *quickjs.Context
+	globals        *quickjs.Value
+	state          *activeReqState
+	runCount       int
+	lastConfigVer  uint64
+	lastCacheVer   uint64
+	dirtyResources bool
+}
+
+func (w *workerRuntime) close() {
+	if w.globals != nil {
+		w.globals.Free()
+		w.globals = nil
+	}
+	if w.ctx != nil {
+		w.ctx.Close()
+		w.ctx = nil
+	}
+	if w.rt != nil {
+		w.rt.Close()
+		w.rt = nil
+	}
+	w.engine = nil
+	w.state = nil
+}
+
+type jsWorkerSlot struct {
+	taskCh  chan jsTask
+	evictCh chan struct{}
+}
+
+var (
+	jsPoolOnce sync.Once
+	jsPoolSem  chan struct{}
+	jsPoolMu   sync.Mutex
+	jsPoolIdle []*jsWorkerSlot
+
+	rePatchAppStart       = regexp.MustCompile(`([A-Za-z0-9_$]+\.start)\s*=\s*(?:\(\s*\)\s*=>|function\s*\(\s*\))\s*\{\s*([A-Za-z0-9_$]+)\(\s*\$request\s*\)\s*;?\s*\}`)
+	rePatchYAMLWrap       = regexp.MustCompile(`(\{\s*safeLoad\s*:\s*[A-Za-z0-9_$]+\s*,\s*load\s*:\s*[A-Za-z0-9_$]+\s*,\s*safeDump\s*:\s*[A-Za-z0-9_$]+\s*,\s*dump\s*:\s*[A-Za-z0-9_$]+\s*,\s*parse\s*:\s*[A-Za-z0-9_$]+\s*,\s*stringify\s*:\s*[A-Za-z0-9_$]+\s*\})`)
+	rePatchJSON5          = regexp.MustCompile(`(\{\s*parse\s*:\s*[A-Za-z0-9_$]+\s*,\s*stringify\s*:\s*[A-Za-z0-9_$]+\s*\})(\s*,\s*[A-Za-z0-9_$]+\s*=\s*[A-Za-z0-9_$]+\s*,\s*[A-Za-z0-9_$]+\s*=\s*[A-Za-z0-9_$]+\s*;\s*return\s+[A-Za-z0-9_$]+)`)
+	rePatchStore          = regexp.MustCompile(`=\s*new\s+([A-Za-z0-9_$]+)\(\s*["']sub-store["']\s*\)`)
+	rePatchRCache         = regexp.MustCompile(`this\._cleanup\(\)\s*;?\s*\}`)
+	rePatchDLCache        = regexp.MustCompile(`!\s*[A-Za-z0-9_$]+\s*&&\s*([A-Za-z0-9_$]+)\.has\(\s*([A-Za-z0-9_$]+)\s*\)`)
+	rePatchShortID        = regexp.MustCompile(`if\s*\(\s*typeof ([A-Za-z0-9_$]+)\s*!==?\s*["']string["']\s*\|\|\s*!([A-Za-z0-9_$]+)\.includes\(\s*["']short-id["']\s*\)\s*\)\s*return ([A-Za-z0-9_$]+)\s*;`)
+	rePatchShortIDHelper  = regexp.MustCompile(`function\s+([A-Za-z0-9_$]+)\s*\(\s*([A-Za-z0-9_$]+)\s*\)\s*\{\s*return\s+typeof\s+([A-Za-z0-9_$]+)\s*===?\s*["']string["']\s*&&\s*([A-Za-z0-9_$]+)\.includes\(\s*["']short-id["']\s*\)\s*;?\s*\}`)
+	rePatchClashPre       = regexp.MustCompile(`\{\s*name\s*:\s*["']Clash Pre-processor["']`)
+	rePatchClashReturnObj = regexp.MustCompile(`^return\s*(\{\s*name(?:\s*:\s*[A-Za-z0-9_$]+)?\s*,)`)
+)
+
+type patchStatus struct {
+	isApp    bool
+	store    bool
+	rCache   bool
+	dlCache  bool
+	yamlWrap bool
+	shortID  bool
+	clashPre bool
+	json5    bool
+}
+
+func patchSubStoreScript(src string) (string, bool, patchStatus) {
+	var st patchStatus
+
+	patched := rePatchAppStart.ReplaceAllString(src, `${1}=()=>{globalThis.__substore_dispatch=${2};if(!globalThis.__substore_booting)${2}($$request)}`)
+	st.isApp = patched != src
+
+	prev := patched
+	patched = rePatchStore.ReplaceAllString(patched, `=globalThis.__substore_R=new $1("sub-store")`)
+	st.store = patched != prev
+
+	prev = patched
+	patched = rePatchRCache.ReplaceAllString(patched, `this._cleanup();globalThis.__register_rcache&&globalThis.__register_rcache(this)}`)
+	st.rCache = patched != prev
+
+	// 通过 !<flag> && <map>.has(<id>) 且紧随 <map>.get(<id>) 的语义结构精确定位 download.js 的 tasks Map，
+	// 避免受 esbuild 非 ASCII 转义或盲替首个 "=new Map" 的误伤。
+	prev = patched
+	if locs := rePatchDLCache.FindAllStringSubmatchIndex(patched, -1); len(locs) > 0 {
+		for _, loc := range locs {
+			tasksVar := patched[loc[2]:loc[3]]
+			idVar := patched[loc[4]:loc[5]]
+			tail := patched[loc[1]:min(len(patched), loc[1]+160)]
+			getRe := regexp.MustCompile(regexp.QuoteMeta(tasksVar) + `\s*\.get\(\s*` + regexp.QuoteMeta(idVar) + `\s*\)`)
+			if getRe.MatchString(tail) {
+				patched = patched[:loc[0]] +
+					"((globalThis.__substore_dlCache=" + tasksVar + ")," + patched[loc[0]:loc[1]] + ")" +
+					patched[loc[1]:]
+				break
+			}
+		}
+	}
+	st.dlCache = patched != prev
+
+	prev = patched
+	patched = rePatchYAMLWrap.ReplaceAllString(patched, `globalThis.__wrap_yaml($1)`)
+	st.yamlWrap = patched != prev
+
+	prev = patched
+	patched = rePatchShortIDHelper.ReplaceAllString(patched, `function $1($2){return typeof $3=="string"&&$4.includes("short-id")&&(!globalThis.__go_needs_short_id_norm||globalThis.__go_needs_short_id_norm($2))}`)
+	if patched == prev {
+		patched = rePatchShortID.ReplaceAllString(patched, `if(typeof $1!="string"||!$1.includes("short-id"))return $1;if(globalThis.__go_needs_short_id_norm&&!globalThis.__go_needs_short_id_norm($1))return $1;`)
+	}
+	st.shortID = patched != prev
+
+	clashOpenIdx := -1
+	if loc := rePatchClashPre.FindStringIndex(patched); loc != nil {
+		clashOpenIdx = loc[0]
+	} else if idx := strings.Index(patched, "Clash Pre-processor"); idx != -1 {
+		clashOpenIdx = findClashPreReturnBrace(patched, idx+len("Clash Pre-processor"))
+	}
+	if clashOpenIdx >= 0 {
+		if closeIdx := findMatchingBrace(patched, clashOpenIdx); closeIdx > clashOpenIdx {
+			patched = patched[:clashOpenIdx] + " globalThis.__wrap_clash_pre(" + patched[clashOpenIdx:closeIdx+1] + ")" + patched[closeIdx+1:]
+			st.clashPre = true
+		}
+	}
+
+	prev = patched
+	patched = rePatchJSON5.ReplaceAllString(patched, `globalThis.__wrap_json5($1)$2`)
+	st.json5 = patched != prev
+
+	return patched, st.isApp, st
+}
+
+// findClashPreReturnBrace 从 "Clash Pre-processor" 字面量后方按括号平衡查找同层级的 return { name... }，
+// 避免硬编码字节窗口或被内嵌函数中的花括号/分号干扰。
+func findClashPreReturnBrace(s string, start int) int {
+	if start < len(s) && (s[start] == '"' || s[start] == '\'') {
+		start++
+	}
+	depth := 0
+	inStr := byte(0)
+	escaped := false
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inStr != 0 {
+			if c == '\\' {
+				escaped = true
+			} else if c == inStr {
+				inStr = 0
 			}
 			continue
 		}
-		task.engine.runInQuickJS(task.execCtx, task.req, task.argument, task.doneCh, task.failCh)
+		switch c {
+		case '"', '\'', '`':
+			inStr = c
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth < 0 {
+				return -1
+			}
+		case 'r':
+			if depth == 0 && strings.HasPrefix(s[i:], "return") {
+				if i > 0 {
+					prev := s[i-1]
+					if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_' || prev == '$' {
+						continue
+					}
+				}
+				if loc := rePatchClashReturnObj.FindStringSubmatchIndex(s[i:min(len(s), i+80)]); len(loc) >= 4 {
+					return i + loc[2]
+				}
+			}
+		}
+	}
+	return -1
+}
+
+func findMatchingBrace(s string, start int) int {
+	depth := 0
+	inStr := byte(0)
+	escaped := false
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inStr != 0 {
+			switch c {
+			case '\\':
+				escaped = true
+			case inStr:
+				inStr = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'', '`':
+			inStr = c
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// 初始化按需创建的 LIFO Worker 并发闸门：顺序请求集中命中同一热实例，避免多核各自持有冗余 C 堆。
+func initJSPool() {
+	jsPoolOnce.Do(func() {
+		workers := envInt("SUBSTORE_WORKERS")
+		if workers <= 0 {
+			workers = 2
+			if runtime.NumCPU() >= 4 && runtime.GOOS != "android" {
+				workers = 3
+			}
+		}
+		jsPoolSem = make(chan struct{}, workers)
+	})
+}
+
+func acquireWorkerSlot(ctx context.Context) (*jsWorkerSlot, error) {
+	initJSPool()
+	select {
+	case jsPoolSem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	jsPoolMu.Lock()
+	if n := len(jsPoolIdle); n > 0 {
+		slot := jsPoolIdle[n-1]
+		jsPoolIdle[n-1] = nil
+		jsPoolIdle = jsPoolIdle[:n-1]
+		jsPoolMu.Unlock()
+		return slot, nil
+	}
+	jsPoolMu.Unlock()
+
+	slot := &jsWorkerSlot{
+		taskCh:  make(chan jsTask, 1),
+		evictCh: make(chan struct{}, 1),
+	}
+	go slot.loop()
+	return slot, nil
+}
+
+func releaseWorkerSlot(slot *jsWorkerSlot) {
+	jsPoolMu.Lock()
+	jsPoolIdle = append(jsPoolIdle, slot)
+	jsPoolMu.Unlock()
+	<-jsPoolSem
+}
+
+// ReleaseIdleWorkers 通知当前空闲的 QuickJS Worker 释放其底层 C 堆运行时，
+// 不影响后续新请求按需重新拉起。
+func ReleaseIdleWorkers() {
+	jsPoolMu.Lock()
+	for _, slot := range jsPoolIdle {
+		select {
+		case slot.evictCh <- struct{}{}:
+		default:
+		}
+	}
+	jsPoolMu.Unlock()
+}
+
+func (s *jsWorkerSlot) loop() {
+	// 常驻绑定固定 OS 线程，满足 QuickJS 栈边界检测且消除线程反复销毁创建开销
+	runtime.LockOSThread()
+	var wr *workerRuntime
+	reuseDisabled := os.Getenv("SUBSTORE_REUSE_RUNTIME") == "0"
+	maxReuse := envInt("SUBSTORE_MAX_REUSE")
+	if maxReuse <= 0 {
+		maxReuse = 150
+	}
+	idleTTL := 180 * time.Second
+	if sec := envInt("SUBSTORE_IDLE_SEC"); sec > 0 {
+		idleTTL = time.Duration(sec) * time.Second
+	}
+
+	defer func() {
+		if wr != nil {
+			wr.close()
+		}
+	}()
+
+	var idleTimer *time.Timer
+	stopTimer := func() {
+		if idleTimer != nil {
+			if !idleTimer.Stop() {
+				select {
+				case <-idleTimer.C:
+				default:
+				}
+			}
+			idleTimer = nil
+		}
+	}
+
+	for {
+		var timerCh <-chan time.Time
+		if wr != nil {
+			idleTimer = time.NewTimer(idleTTL)
+			timerCh = idleTimer.C
+		}
+
+		var task jsTask
+		select {
+		case task = <-s.taskCh:
+			stopTimer()
+			// 若与驱逐信号同时到达，优先执行新任务
+			select {
+			case <-s.evictCh:
+			default:
+			}
+		case <-timerCh:
+			idleTimer = nil
+			if wr != nil {
+				wr.close()
+				wr = nil
+			}
+			continue
+		case <-s.evictCh:
+			stopTimer()
+			if wr != nil {
+				wr.close()
+				wr = nil
+			}
+			continue
+		}
+
+		func() {
+			defer releaseWorkerSlot(s)
+
+			if task.execCtx.Err() != nil {
+				select {
+				case task.failCh <- task.execCtx.Err():
+				default:
+				}
+				return
+			}
+
+			// 仅对真实 Sub-Store 应用启用常驻复用；普通短脚本每轮重建保证隔离
+			canReuse := task.engine.isSubStoreApp && !reuseDisabled
+			if !canReuse || wr == nil || wr.engine != task.engine || wr.runCount >= maxReuse {
+				if wr != nil {
+					wr.close()
+					wr = nil
+				}
+				var err error
+				wr, err = task.engine.newWorkerRuntime()
+				if err != nil {
+					select {
+					case task.failCh <- err:
+					default:
+					}
+					return
+				}
+			}
+
+			ok := task.engine.runTaskInWorker(wr, task.execCtx, task.req, task.argument, task.doneCh, task.failCh)
+			if !ok || !canReuse {
+				wr.close()
+				wr = nil
+			} else {
+				wr.runCount++
+			}
+		}()
 	}
 }
 
@@ -150,10 +517,37 @@ func NewLoonEngine(scriptSrc []byte, scriptTag string, store *LoonKVStore, logge
 
 	bScript, _ := json.Marshal(map[string]any{"name": scriptTag, "startTime": time.Now().UnixMilli()})
 
+	srcStr := string(scriptSrc)
+	patchedSrc, isSubStoreApp, pStatus := patchSubStoreScript(srcStr)
+	if isSubStoreApp {
+		if !pStatus.store || !pStatus.rCache || !pStatus.dlCache || !pStatus.yamlWrap || !pStatus.clashPre {
+			logger.Warn("Sub-Store 部分关键补丁未命中，缓存或性能加速可能降级",
+				"store", pStatus.store,
+				"rCache", pStatus.rCache,
+				"dlCache", pStatus.dlCache,
+				"yaml", pStatus.yamlWrap,
+				"shortID", pStatus.shortID,
+				"clashPre", pStatus.clashPre,
+				"json5", pStatus.json5,
+			)
+		} else if os.Getenv("SUBSTORE_NET_DEBUG") == "1" {
+			logger.Info("Sub-Store 补丁命中状态",
+				"app", pStatus.isApp,
+				"store", pStatus.store,
+				"rCache", pStatus.rCache,
+				"dlCache", pStatus.dlCache,
+				"yaml", pStatus.yamlWrap,
+				"shortID", pStatus.shortID,
+				"clashPre", pStatus.clashPre,
+				"json5", pStatus.json5,
+			)
+		}
+	}
+
 	initScript := string(initScriptBytes)
 	initScript = strings.Replace(initScript, "__LOON_JSON_OBJ__", string(bLoon), 1)
 	initScript = strings.Replace(initScript, "__SCRIPT_JSON_OBJ__", string(bScript), 1)
-	initScript = strings.Replace(initScript, "__SCRIPT_SRC__", string(scriptSrc), 1)
+	initScript = strings.Replace(initScript, "__SCRIPT_SRC__", patchedSrc, 1)
 
 	bytecode, err := ctx.Compile(initScript)
 	if err != nil {
@@ -166,15 +560,15 @@ func NewLoonEngine(scriptSrc []byte, scriptTag string, store *LoonKVStore, logge
 	rt.Close()
 
 	engine := &LoonEngine{
-		scriptSrc:        string(scriptSrc),
 		store:            store,
 		scriptTag:        scriptTag,
 		timeout:          3 * time.Minute,
 		logger:           logger,
 		httpClient:       httpClient,
 		netDebug:         os.Getenv("SUBSTORE_NET_DEBUG") == "1",
-		defaultUAs:       extractScriptDefaultUAs(string(scriptSrc)),
+		defaultUAs:       extractScriptDefaultUAs(srcStr),
 		subStoreBytecode: bytecode,
+		isSubStoreApp:    isSubStoreApp,
 	}
 
 	if engine.netDebug {
@@ -186,24 +580,22 @@ func NewLoonEngine(scriptSrc []byte, scriptTag string, store *LoonKVStore, logge
 
 func (e *LoonEngine) Execute(execCtx context.Context, req *LoonHTTPRequest, argument string) (*LoonHTTPResponse, error) {
 	execStart := time.Now()
-	initJSPool()
+
+	slot, err := acquireWorkerSlot(execCtx)
+	if err != nil {
+		return nil, err
+	}
 
 	doneCh := make(chan loonResult, 1)
 	failCh := make(chan error, 1)
 
-	task := jsTask{
+	slot.taskCh <- jsTask{
 		engine:   e,
 		execCtx:  execCtx,
 		req:      req,
 		argument: argument,
 		doneCh:   doneCh,
 		failCh:   failCh,
-	}
-
-	select {
-	case jsTaskCh <- task:
-	case <-execCtx.Done():
-		return nil, execCtx.Err()
 	}
 
 	var resp *LoonHTTPResponse
@@ -276,101 +668,119 @@ func decompressDeflate(data []byte) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(fr, 64<<20))
 }
 
-func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest, argument string, doneCh chan<- loonResult, failCh chan<- error) {
-	runCtx, runCancel := context.WithTimeout(execCtx, e.timeout)
-	defer runCancel()
-
+func (e *LoonEngine) newWorkerRuntime() (*workerRuntime, error) {
 	rt := quickjs.NewRuntime()
 	memLimit, stackSize := jsRuntimeLimits()
 	rt.SetMemoryLimit(memLimit)
 	rt.SetMaxStackSize(stackSize)
-	defer rt.Close()
+	if runtime.GOOS == "android" {
+		rt.SetGCThreshold(8 << 20)
+	} else {
+		rt.SetGCThreshold(16 << 20)
+	}
 
 	ctx := rt.NewContext()
-	defer ctx.Close()
-
-	defer func() {
-		if r := recover(); r != nil {
-			select {
-			case failCh <- fmt.Errorf("QuickJS 引擎崩溃 (已拦截): %v", r):
-			default:
-			}
-		}
-	}()
-
-	var execStopped atomic.Bool
-	defer execStopped.Store(true)
-
-	var timersMu sync.Mutex
-	goTimers := make(map[string]*time.Timer)
-	defer func() {
-		timersMu.Lock()
-		for _, t := range goTimers {
-			t.Stop()
-		}
-		clear(goTimers)
-		timersMu.Unlock()
-	}()
-
 	globals := ctx.Globals()
-	defer globals.Free()
 
-	globalNoCache, queryURL := hasNoCacheQueryParam(req.URL)
-	noCacheURLs := make(map[string]struct{})
-	extraUASet := make(map[string]struct{}, len(e.defaultUAs)+8)
-	for _, ua := range e.defaultUAs {
-		extraUASet[ua] = struct{}{}
-	}
-	for k, v := range req.Headers {
-		if strings.EqualFold(k, "User-Agent") && strings.TrimSpace(v) != "" {
-			extraUASet[strings.TrimSpace(v)] = struct{}{}
-		}
-	}
-	if parsedReqURL, err := url.Parse(req.URL); err == nil {
-		if ua := strings.TrimSpace(parsedReqURL.Query().Get("ua")); ua != "" {
-			extraUASet[ua] = struct{}{}
-		}
-	}
-	if queryURL != "" {
-		if base, hasNC := parseNoCacheURL(queryURL); hasNC && base != "" {
-			noCacheURLs[base] = struct{}{}
-		}
+	wr := &workerRuntime{
+		engine:  e,
+		rt:      rt,
+		ctx:     ctx,
+		globals: globals,
 	}
 
-	if e.store != nil {
-		storeInfo := e.store.NoCacheSnapshot()
-		maps.Copy(noCacheURLs, storeInfo.urls)
-		for _, ua := range storeInfo.uas {
-			extraUASet[ua] = struct{}{}
+	// Go 原生 YAML / Clash Pre-processor 加速桥接
+	globals.Set("__go_yaml_to_json", ctx.NewFunction(func(ctx *quickjs.Context, this *quickjs.Value, args []*quickjs.Value) *quickjs.Value {
+		if len(args) == 0 {
+			return ctx.String("")
 		}
-	}
-	if trimmedBody := strings.TrimSpace(req.Body); strings.HasPrefix(trimmedBody, "{") || strings.HasPrefix(trimmedBody, "[") {
-		var bodyObj any
-		if json.Unmarshal([]byte(trimmedBody), &bodyObj) == nil {
-			collectNoCacheFromAny(bodyObj, noCacheURLs, extraUASet)
+		var sink yaml.CommentMap
+		if st := wr.state; st != nil {
+			sink = st.yamlComments
 		}
-	}
-	if e.store != nil {
-		for u := range noCacheURLs {
-			for _, ua := range e.store.GetURLUAs(u) {
-				extraUASet[ua] = struct{}{}
+		return ctx.String(goYAMLToJSON(args[0].String(), sink))
+	}))
+	globals.Set("__go_json_to_yaml", ctx.NewFunction(func(ctx *quickjs.Context, this *quickjs.Value, args []*quickjs.Value) *quickjs.Value {
+		if len(args) == 0 {
+			return ctx.String("")
+		}
+		optsJSON := ""
+		if len(args) >= 2 && !args[1].IsNull() && !args[1].IsUndefined() {
+			optsJSON = args[1].String()
+		}
+		var cm yaml.CommentMap
+		if st := wr.state; st != nil {
+			cm = st.yamlComments
+		}
+		return ctx.String(goJSONToYAML(args[0].String(), optsJSON, cm))
+	}))
+	globals.Set("__go_clash_extract_proxies", ctx.NewFunction(func(ctx *quickjs.Context, this *quickjs.Value, args []*quickjs.Value) *quickjs.Value {
+		if len(args) == 0 {
+			return ctx.String("")
+		}
+		return ctx.String(goClashExtractProxies(args[0].String()))
+	}))
+
+	globals.Set("__go_clash_extract_proxy_lines", ctx.NewFunction(func(ctx *quickjs.Context, this *quickjs.Value, args []*quickjs.Value) *quickjs.Value {
+		if len(args) == 0 {
+			return ctx.String("")
+		}
+		return ctx.String(goClashExtractProxyLines(args[0].String()))
+	}))
+
+	globals.Set("__go_b64_decode_latin1", ctx.NewFunction(func(ctx *quickjs.Context, this *quickjs.Value, args []*quickjs.Value) *quickjs.Value {
+		if len(args) == 0 {
+			return ctx.Undefined()
+		}
+		data, err := decodeBase64Flexible(args[0].String())
+		if err != nil {
+			return ctx.Undefined()
+		}
+		hasHigh := false
+		for _, b := range data {
+			if b >= 0x80 {
+				hasHigh = true
+				break
 			}
 		}
-	}
-
-	maskedCacheEntries := make(map[string]map[string]json.RawMessage)
-	collectUAs := func() []string {
-		uas := make([]string, 0, len(extraUASet)+4)
-		for ua := range extraUASet {
-			uas = append(uas, ua)
+		if !hasHigh {
+			return ctx.String(string(data))
 		}
-		if e.store != nil {
-			for u := range noCacheURLs {
-				uas = append(uas, e.store.GetURLUAs(u)...)
+		buf := make([]byte, 0, len(data)*2)
+		for _, b := range data {
+			if b < 0x80 {
+				buf = append(buf, b)
+			} else {
+				buf = append(buf, 0xC0|(b>>6), 0x80|(b&0x3F))
 			}
 		}
-		return uas
-	}
+		return ctx.String(string(buf))
+	}))
+
+	globals.Set("__go_b64_encode_latin1", ctx.NewFunction(func(ctx *quickjs.Context, this *quickjs.Value, args []*quickjs.Value) *quickjs.Value {
+		if len(args) == 0 {
+			return ctx.String("")
+		}
+		s := args[0].String()
+		isASCII := true
+		for i := 0; i < len(s); i++ {
+			if s[i] >= 0x80 {
+				isASCII = false
+				break
+			}
+		}
+		if isASCII {
+			return ctx.String(base64.StdEncoding.EncodeToString([]byte(s)))
+		}
+		out := make([]byte, 0, len(s))
+		for _, r := range s {
+			if r > 0xff {
+				return ctx.Undefined()
+			}
+			out = append(out, byte(r))
+		}
+		return ctx.String(base64.StdEncoding.EncodeToString(out))
+	}))
 
 	// 兼容 __orig_b64 快速解码路径
 	globals.Set("__go_base64_to_string", ctx.NewFunction(func(ctx *quickjs.Context, this *quickjs.Value, args []*quickjs.Value) *quickjs.Value {
@@ -520,6 +930,10 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 	}))
 
 	globals.Set("__done", ctx.NewFunction(func(ctx *quickjs.Context, this *quickjs.Value, args []*quickjs.Value) *quickjs.Value {
+		st := wr.state
+		if st == nil || st.stopped.Load() {
+			return ctx.Undefined()
+		}
 		metaJson := "{}"
 		if len(args) > 0 && !args[0].IsNull() && !args[0].IsUndefined() {
 			metaJson = args[0].String()
@@ -530,7 +944,7 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 		}
 
 		select {
-		case doneCh <- loonResult{meta: metaJson, body: bodyStr}:
+		case st.doneCh <- loonResult{meta: metaJson, body: bodyStr}:
 		default:
 		}
 		return ctx.Undefined()
@@ -550,14 +964,22 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 			return ctx.Undefined()
 		}
 
-		if isResourceCacheKey(key) && (globalNoCache || len(noCacheURLs) > 0) && str != "" {
+		st := wr.state
+		if st != nil && isResourceCacheKey(key) && (st.globalNoCache || len(st.noCacheURLs) > 0) && str != "" {
 			var cacheMap map[string]json.RawMessage
 			if err := json.Unmarshal([]byte(str), &cacheMap); err == nil && len(cacheMap) > 0 {
-				if globalNoCache {
-					maskedCacheEntries[key] = cacheMap
+				if st.globalNoCache {
+					st.maskedCacheEntries[key] = cacheMap
 					str = "{}"
 				} else {
-					candKeys := candidateCacheKeys(noCacheURLs, collectUAs())
+					uas := make([]string, 0, len(st.extraUASet)+4)
+					for ua := range st.extraUASet {
+						uas = append(uas, ua)
+					}
+					for u := range st.noCacheURLs {
+						uas = append(uas, e.store.GetURLUAs(u)...)
+					}
+					candKeys := candidateCacheKeys(st.noCacheURLs, uas)
 					removed := false
 					for k, rawVal := range cacheMap {
 						if _, hit := candKeys[k]; hit {
@@ -566,7 +988,7 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 							continue
 						}
 						rawStr := string(rawVal)
-						for u := range noCacheURLs {
+						for u := range st.noCacheURLs {
 							if k == u || strings.HasPrefix(k, u) || strings.Contains(rawStr, u) {
 								delete(cacheMap, k)
 								removed = true
@@ -577,6 +999,10 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 					if removed {
 						if b, mErr := json.Marshal(cacheMap); mErr == nil {
 							str = string(b)
+							cleaned := str
+							if e.store.Write(&cleaned, key) {
+								st.selfCacheWrites.Add(1)
+							}
 						}
 					}
 				}
@@ -597,8 +1023,9 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 		if valArg.IsNull() || valArg.IsUndefined() || str == "undefined" || str == "null" {
 			valPtr = nil
 		} else {
-			if isResourceCacheKey(key) && globalNoCache {
-				if masked := maskedCacheEntries[key]; len(masked) > 0 {
+			st := wr.state
+			if st != nil && isResourceCacheKey(key) && st.globalNoCache {
+				if masked := st.maskedCacheEntries[key]; len(masked) > 0 {
 					var newMap map[string]json.RawMessage
 					if json.Unmarshal([]byte(str), &newMap) == nil && newMap != nil {
 						merged := make(map[string]json.RawMessage, len(masked)+len(newMap))
@@ -612,7 +1039,13 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 			}
 			valPtr = &str
 		}
-		return ctx.NewBool(e.store.Write(valPtr, key))
+		ok := e.store.Write(valPtr, key)
+		if ok && key != "sub-store" {
+			if st := wr.state; st != nil {
+				st.selfCacheWrites.Add(1)
+			}
+		}
+		return ctx.NewBool(ok)
 	}))
 
 	globals.Set("__notify_post", ctx.NewFunction(func(ctx *quickjs.Context, this *quickjs.Value, args []*quickjs.Value) *quickjs.Value {
@@ -620,59 +1053,58 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 			title := args[0].String()
 			subtitle := args[1].String()
 			content := args[2].String()
-			e.logger.Info("🔔 [通知] "+title, "subtitle", subtitle, "content", content)
 
-			pushConfig := config.GlobalConfig.SubStorePushService
+			tagPrefix := ""
+			if st := wr.state; st != nil && st.sourceTag != "" {
+				tagPrefix = "[" + st.sourceTag + "] "
+			}
+
+			e.logger.Info(tagPrefix+"[通知] "+title, "subtitle", subtitle, "content", content)
+
+			pushConfig := strings.TrimSpace(config.GlobalConfig.SubStorePushService)
 			if pushConfig != "" {
-				go func(cfg, t, st, c string) {
+				go func(cfg, t, st, c, prefix string) {
 					pushMsg := c
 					if st != "" {
-						pushMsg = st + "  \n" + c
+						pushMsg = st + "\n" + c
 					}
 
-					if strings.Contains(cfg, "[推送内容]") {
-						finalURL := strings.Replace(cfg, "[推送标题]", url.PathEscape(t), 1)
-						finalURL = strings.Replace(finalURL, "[推送内容]", url.PathEscape(pushMsg), 1)
-						pushCtx, pushCancel := context.WithTimeout(context.Background(), 15*time.Second)
-						defer pushCancel()
-						pushReq, err := http.NewRequestWithContext(pushCtx, http.MethodGet, finalURL, nil)
-						if err == nil {
-							var resp *http.Response
-							if resp, err = e.httpClient.Do(pushReq); err == nil {
-								_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-								resp.Body.Close()
+					// 1. 自定义占位符 HTTP GET 模式
+					if strings.Contains(cfg, "[推送内容]") || strings.Contains(cfg, "[推送标题]") {
+						finalURL := renderPushTemplateURL(cfg, t, pushMsg)
+						if method, err := utils.DoHTTPGetWithFallback(finalURL, e.httpClient); err != nil {
+							e.logger.Warn(prefix+"[通知] "+"HTTP 推送失败", "err", err)
+						} else {
+							e.logger.Info(prefix+"[通知] "+"HTTP 推送成功", "method", method)
+						}
+						return
+					}
+
+					// 2. Apprise 模式："apprise" 复用全局 RecipientURL；否则拆分自定义渠道（如 ntfy://topic）
+					var recipients []string
+					if strings.EqualFold(cfg, "apprise") {
+						recipients = config.GlobalConfig.RecipientURL
+					} else {
+						for item := range strings.SplitSeq(cfg, ",") {
+							if s := strings.TrimSpace(item); s != "" {
+								recipients = append(recipients, s)
 							}
 						}
-						if err != nil {
-							e.logger.Warn("Sub-Store HTTP 推送失败", "err", err)
+					}
+					if len(recipients) == 0 {
+						return
+					}
+
+					// 统一使用 text 格式，避免节点名中未闭合的 _ / * / | / [] 破坏下游解析
+					results := utils.SendNotifyTo(utils.NotifySubStore, recipients, t, pushMsg, "text")
+					for _, res := range results {
+						if res.OK {
+							e.logger.Info(prefix+"[通知] "+"Apprise 推送成功", "target", res.Name, "method", res.Method, "content", c)
+						} else {
+							e.logger.Warn(prefix+"[通知] "+"Apprise 推送失败", "target", res.Name, "err", res.Error)
 						}
-						return
 					}
-
-					var targetURLs string
-					if strings.ToLower(strings.TrimSpace(cfg)) == "apprise" {
-						targetURLs = strings.Join(config.GlobalConfig.RecipientURL, ",")
-					} else {
-						targetURLs = cfg
-					}
-
-					if targetURLs == "" {
-						return
-					}
-
-					req := utils.NotifyRequest{
-						URLs:   targetURLs,
-						Body:   pushMsg,
-						Title:  t,
-						Format: "markdown",
-					}
-
-					if err := utils.Notify(req, ""); err != nil {
-						e.logger.Warn("Sub-Store Apprise 推送失败", "err", err)
-					} else {
-						e.logger.Debug("Sub-Store Apprise 推送成功")
-					}
-				}(pushConfig, title, subtitle, content)
+				}(pushConfig, title, subtitle, content, tagPrefix)
 			}
 		}
 		return ctx.Undefined()
@@ -683,11 +1115,16 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 			return ctx.Undefined()
 		}
 		level, msg := args[0].String(), args[1].String()
+		if strings.TrimSpace(msg) == "" {
+			return ctx.Undefined()
+		}
 		if u, ua, ok := extractCachedLogURLUA(msg); ok {
 			if e.store != nil {
 				e.store.RecordURLUA(u, ua)
 			}
-			extraUASet[ua] = struct{}{}
+			if st := wr.state; st != nil {
+				st.extraUASet[ua] = struct{}{}
+			}
 		}
 		if strings.Contains(msg, "┅┅┅┅") || strings.Contains(msg, "Sub-Store -- v") {
 			if e.bannerPrinted.CompareAndSwap(false, true) {
@@ -712,7 +1149,8 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 	}))
 
 	globals.Set("__go_http_request_async", ctx.NewFunction(func(ctx *quickjs.Context, this *quickjs.Value, args []*quickjs.Value) *quickjs.Value {
-		if len(args) < 3 {
+		st := wr.state
+		if len(args) < 3 || st == nil || st.stopped.Load() {
 			return ctx.Undefined()
 		}
 		method, reqOptsJSON, jsReqId := args[0].String(), args[1].String(), args[2].String()
@@ -755,8 +1193,9 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 		}
 
 		reqBaseURL, reqHasNC := parseNoCacheURL(opts.URL)
-		_, isListedNoCache := noCacheURLs[reqBaseURL]
-		bypassHTTPCache := globalNoCache || reqHasNC || isListedNoCache
+		_, isListedNoCache := st.noCacheURLs[reqBaseURL]
+		bypassHTTPCache := st.globalNoCache || reqHasNC || isListedNoCache
+		runCtx := st.runCtx
 
 		go func() {
 			defer func() {
@@ -917,17 +1356,19 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 				break
 			}
 
-			if timing != nil && timing.start.Unix() > 0 {
+			if timing != nil && timing.start.Unix() > 0 && e.netDebug {
 				timing.total = time.Since(timing.start)
-				if e.netDebug {
-					e.logger.Info("底层HTTP分段耗时",
-						"url", opts.URL,
-						"dnsMs", timing.dnsDone.Sub(timing.dnsStart).Milliseconds(),
-						"tcpMs", timing.connectDone.Sub(timing.connectStart).Milliseconds(),
-						"ttfbMs", timing.gotFirstByte.Sub(timing.start).Milliseconds(),
-						"totalMs", timing.total.Milliseconds(),
-					)
+				var ttfbMs int64 = -1
+				if !timing.gotFirstByte.IsZero() {
+					ttfbMs = timing.gotFirstByte.Sub(timing.start).Milliseconds()
 				}
+				e.logger.Info("底层HTTP分段耗时",
+					"url", opts.URL,
+					"dnsMs", timing.dnsDone.Sub(timing.dnsStart).Milliseconds(),
+					"tcpMs", timing.connectDone.Sub(timing.connectStart).Milliseconds(),
+					"ttfbMs", ttfbMs,
+					"totalMs", timing.total.Milliseconds(),
+				)
 			}
 
 			if err != nil {
@@ -941,29 +1382,20 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 					if len(snippet) > 200 {
 						snippet = snippet[:200] + "..."
 					}
-					slog.Debug("API 请求被拒绝", "status", httpResp.StatusCode, "response", snippet)
-					e.logger.Error("API 请求被拒绝", "method", httpReq.Method, "url", opts.URL, "status", httpResp.StatusCode, "response", snippet)
+					if isDnsReq {
+						if e.netDebug {
+							e.logger.Debug("DNS 请求返回异常状态（将尝试回退）", "method", httpReq.Method, "url", opts.URL, "status", httpResp.StatusCode, "response", snippet)
+						}
+					} else {
+						slog.Debug("API 请求被拒绝", "status", httpResp.StatusCode, "response", snippet)
+						e.logger.Error("API 请求被拒绝", "method", httpReq.Method, "url", opts.URL, "status", httpResp.StatusCode, "response", snippet)
+					}
 				}
 
 				res.Response = &ResponseObject{
 					Status:  httpResp.StatusCode,
 					Headers: make(map[string]string, len(httpResp.Header)),
 				}
-
-				if e.netDebug {
-					e.logger.Info("上游响应缓存头诊断",
-						"url", opts.URL,
-						"status", httpResp.StatusCode,
-						"bodyLen", len(bodyBytes),
-						"bodyMd5", md5Hex(string(bodyBytes)),
-						"cacheControl", httpResp.Header.Get("Cache-Control"),
-						"age", httpResp.Header.Get("Age"),
-						"cfCache", httpResp.Header.Get("Cf-Cache-Status"),
-						"xCache", httpResp.Header.Get("X-Cache"),
-						"etag", httpResp.Header.Get("Etag"),
-					)
-				}
-
 				for k, v := range httpResp.Header {
 					res.Response.Headers[strings.ToLower(k)] = v[0]
 				}
@@ -988,12 +1420,12 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 				res.IsBinary = isBinary
 			}
 
-			if execStopped.Load() {
+			if st.stopped.Load() {
 				return
 			}
 			resBytes, _ := json.Marshal(res)
 			ctx.Schedule(func(inner *quickjs.Context) {
-				if execStopped.Load() {
+				if st.stopped.Load() || wr.state != st {
 					return
 				}
 				idVal := inner.String(jsReqId)
@@ -1028,7 +1460,8 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 	}))
 
 	globals.Set("__go_dns_query_async", ctx.NewFunction(func(ctx *quickjs.Context, this *quickjs.Value, args []*quickjs.Value) *quickjs.Value {
-		if len(args) < 2 {
+		st := wr.state
+		if len(args) < 2 || st == nil || st.stopped.Load() {
 			return ctx.Undefined()
 		}
 		optsJson, jsReqId := args[0].String(), args[1].String()
@@ -1044,6 +1477,7 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 			e.logger.Error("脚本底层解析 DNS 参数失败", "err", err, "reqId", jsReqId)
 		}
 
+		runCtx := st.runCtx
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
@@ -1104,12 +1538,12 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 				resObj.Response = &DnsResponse{Answers: answers}
 			}
 
-			if execStopped.Load() {
+			if st.stopped.Load() {
 				return
 			}
 			resBytes, _ := json.Marshal(resObj)
 			ctx.Schedule(func(inner *quickjs.Context) {
-				if execStopped.Load() {
+				if st.stopped.Load() || wr.state != st {
 					return
 				}
 				idVal := inner.String(jsReqId)
@@ -1132,22 +1566,22 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 
 	// 使用 time.AfterFunc（零休眠协程开销），并支持 clearTimeout 主动取消
 	globals.Set("__go_set_timeout", ctx.NewFunction(func(ctx *quickjs.Context, this *quickjs.Value, args []*quickjs.Value) *quickjs.Value {
-		if len(args) < 2 {
+		st := wr.state
+		if len(args) < 2 || st == nil || st.stopped.Load() {
 			return ctx.Undefined()
 		}
 		id := args[0].String()
 		delay := max(args[1].Int32(), 0)
 
-		var t *time.Timer
-		t = time.AfterFunc(time.Duration(delay)*time.Millisecond, func() {
-			timersMu.Lock()
-			delete(goTimers, id)
-			timersMu.Unlock()
-			if execStopped.Load() {
+		t := time.AfterFunc(time.Duration(delay)*time.Millisecond, func() {
+			st.timersMu.Lock()
+			delete(st.goTimers, id)
+			st.timersMu.Unlock()
+			if st.stopped.Load() {
 				return
 			}
 			ctx.Schedule(func(inner *quickjs.Context) {
-				if execStopped.Load() {
+				if st.stopped.Load() || wr.state != st {
 					return
 				}
 				idVal := inner.String(id)
@@ -1159,32 +1593,153 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 			})
 		})
 
-		timersMu.Lock()
-		goTimers[id] = t
-		timersMu.Unlock()
+		st.timersMu.Lock()
+		st.goTimers[id] = t
+		st.timersMu.Unlock()
 		return ctx.Undefined()
 	}))
 
 	globals.Set("__go_clear_timeout", ctx.NewFunction(func(ctx *quickjs.Context, this *quickjs.Value, args []*quickjs.Value) *quickjs.Value {
-		if len(args) > 0 {
+		st := wr.state
+		if len(args) > 0 && st != nil {
 			id := args[0].String()
-			timersMu.Lock()
-			if t, ok := goTimers[id]; ok {
+			st.timersMu.Lock()
+			if t, ok := st.goTimers[id]; ok {
 				t.Stop()
-				delete(goTimers, id)
+				delete(st.goTimers, id)
 			}
-			timersMu.Unlock()
+			st.timersMu.Unlock()
 		}
 		return ctx.Undefined()
 	}))
 
+	// 如果是真实的 Sub-Store 应用，在 Worker 初始化时只执行 1 次字节码注册全部路由与模块
+	if e.isSubStoreApp {
+		bootSt := &activeReqState{
+			runCtx:             context.Background(),
+			noCacheURLs:        map[string]struct{}{},
+			extraUASet:         map[string]struct{}{},
+			maskedCacheEntries: map[string]map[string]json.RawMessage{},
+			goTimers:           map[string]*time.Timer{},
+		}
+		wr.state = bootSt
+		if e.store != nil {
+			wr.lastConfigVer = e.store.ConfigVersion()
+			wr.lastCacheVer = e.store.CacheVersion()
+		}
+
+		bootPre := ctx.Eval(`globalThis.__substore_booting = true; globalThis.$argument = "cors=*";`)
+		bootPre.Free()
+
+		bytecodeVal := ctx.EvalBytecode(e.subStoreBytecode)
+		if bytecodeVal.IsException() {
+			err := ctx.Exception()
+			bytecodeVal.Free()
+			bootSt.clearTimers()
+			wr.close()
+			return nil, fmt.Errorf("初始化 Sub-Store 运行时失败: %w", err)
+		}
+		bytecodeVal.Free()
+
+		bootPost := ctx.Eval(`globalThis.__substore_booting = false;`)
+		bootPost.Free()
+
+		bootSt.stopped.Store(true)
+		bootSt.clearTimers()
+		wr.state = nil
+	}
+
+	return wr, nil
+}
+
+func (e *LoonEngine) runTaskInWorker(
+	wr *workerRuntime,
+	execCtx context.Context,
+	req *LoonHTTPRequest,
+	argument string,
+	doneCh chan<- loonResult,
+	failCh chan<- error,
+) (healthy bool) {
+	runCtx, runCancel := context.WithTimeout(execCtx, e.timeout)
+	defer runCancel()
+
+	defer func() {
+		if r := recover(); r != nil {
+			healthy = false
+			select {
+			case failCh <- fmt.Errorf("QuickJS 引擎崩溃 (已拦截): %v", r):
+			default:
+			}
+		}
+	}()
+
+	globalNoCache, queryURL := hasNoCacheQueryParam(req.URL)
+	noCacheURLs := make(map[string]struct{})
+	extraUASet := make(map[string]struct{}, len(e.defaultUAs)+8)
+	for _, ua := range e.defaultUAs {
+		extraUASet[ua] = struct{}{}
+	}
+	for k, v := range req.Headers {
+		if strings.EqualFold(k, "User-Agent") && strings.TrimSpace(v) != "" {
+			extraUASet[strings.TrimSpace(v)] = struct{}{}
+		}
+	}
+	if parsedReqURL, err := url.Parse(req.URL); err == nil {
+		if ua := strings.TrimSpace(parsedReqURL.Query().Get("ua")); ua != "" {
+			extraUASet[ua] = struct{}{}
+		}
+	}
+	if queryURL != "" {
+		if base, hasNC := parseNoCacheURL(queryURL); hasNC && base != "" {
+			noCacheURLs[base] = struct{}{}
+		}
+	}
+	if e.store != nil {
+		storeInfo := e.store.NoCacheSnapshot()
+		maps.Copy(noCacheURLs, storeInfo.urls)
+		for _, ua := range storeInfo.uas {
+			extraUASet[ua] = struct{}{}
+		}
+	}
+	bodyHasNoCache := false
+	if trimmedBody := strings.TrimSpace(req.Body); strings.HasPrefix(trimmedBody, "{") || strings.HasPrefix(trimmedBody, "[") {
+		var bodyObj any
+		if json.Unmarshal([]byte(trimmedBody), &bodyObj) == nil {
+			bodyHasNoCache = collectNoCacheFromAny(bodyObj, noCacheURLs, extraUASet)
+		}
+	}
+	if e.store != nil {
+		for u := range noCacheURLs {
+			for _, ua := range e.store.GetURLUAs(u) {
+				extraUASet[ua] = struct{}{}
+			}
+		}
+	}
+
+	st := &activeReqState{
+		runCtx:             runCtx,
+		doneCh:             doneCh,
+		sourceTag:          extractSubStoreSourceTag(req.URL),
+		globalNoCache:      globalNoCache,
+		noCacheURLs:        noCacheURLs,
+		extraUASet:         extraUASet,
+		maskedCacheEntries: make(map[string]map[string]json.RawMessage),
+		goTimers:           make(map[string]*time.Timer),
+	}
+	wr.state = st
+	defer func() {
+		st.stopped.Store(true)
+		st.clearTimers()
+		wr.state = nil
+	}()
+
 	// 当外部 Context 取消或引擎超时时，立即唤醒阻塞在 ctx.Await 上的 Worker 释放线程
 	stopAfter := context.AfterFunc(runCtx, func() {
-		if execStopped.Load() {
+		if st.stopped.Load() {
 			return
 		}
-		ctx.Schedule(func(inner *quickjs.Context) {
-			if execStopped.Load() {
+		wr.ctx.Schedule(func(inner *quickjs.Context) {
+			if st.stopped.Load() || wr.state != st {
 				return
 			}
 			reason := "Sub-Store script aborted"
@@ -1192,7 +1747,7 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 				reason = err.Error()
 			}
 			reasonVal := inner.String(reason)
-			ret := globals.Call("__abort_done", reasonVal)
+			ret := wr.globals.Call("__abort_done", reasonVal)
 			reasonVal.Free()
 			if ret != nil {
 				ret.Free()
@@ -1201,7 +1756,11 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 	})
 	defer stopAfter()
 
-	reqMap := map[string]any{"url": req.URL, "method": req.Method, "headers": req.Headers}
+	headers := req.Headers
+	if headers == nil {
+		headers = map[string]string{}
+	}
+	reqMap := map[string]any{"url": req.URL, "method": req.Method, "headers": headers}
 	if req.Body != "" {
 		reqMap["body"] = req.Body
 	}
@@ -1209,58 +1768,96 @@ func (e *LoonEngine) runInQuickJS(execCtx context.Context, req *LoonHTTPRequest,
 
 	scriptStart := time.Now()
 
-	bytecodeVal := ctx.EvalBytecode(e.subStoreBytecode)
-	if bytecodeVal.IsException() {
-		err := ctx.Exception()
-		select {
-		case failCh <- fmt.Errorf("执行字节码异常: %w", err):
-		default:
+	// 非 Sub-Store 独立测试脚本：现场执行字节码并标记不复用
+	if !e.isSubStoreApp {
+		bytecodeVal := wr.ctx.EvalBytecode(e.subStoreBytecode)
+		if bytecodeVal.IsException() {
+			err := wr.ctx.Exception()
+			select {
+			case failCh <- fmt.Errorf("执行字节码异常: %w", err):
+			default:
+			}
+			bytecodeVal.Free()
+			return false
 		}
 		bytecodeVal.Free()
-		return
 	}
-	bytecodeVal.Free()
 
-	reqVal := ctx.String(string(bReq))
-	argVal := ctx.String(argument)
-	promiseVal := globals.Call("__start_sub_store", reqVal, argVal)
+	var configVer, cacheVer uint64
+	if e.store != nil {
+		configVer = e.store.SyncMainModTime()
+		cacheVer = e.store.CacheVersion()
+	}
+	reloadMain := e.isSubStoreApp && (configVer != wr.lastConfigVer)
+	reloadRes := e.isSubStoreApp && (globalNoCache || bodyHasNoCache || wr.dirtyResources ||
+		cacheVer != wr.lastCacheVer || (len(noCacheURLs) > 0 && configVer != wr.lastConfigVer))
+	clearDlCache := e.isSubStoreApp
+
+	reqVal := wr.ctx.String(string(bReq))
+	argVal := wr.ctx.String(argument)
+	reloadMainVal := wr.ctx.NewBool(reloadMain)
+	reloadResVal := wr.ctx.NewBool(reloadRes)
+	clearDlVal := wr.ctx.NewBool(clearDlCache)
+	promiseVal := wr.globals.Call("__dispatch_sub_store", reqVal, argVal, reloadMainVal, reloadResVal, clearDlVal)
 	reqVal.Free()
 	argVal.Free()
+	reloadMainVal.Free()
+	reloadResVal.Free()
+	clearDlVal.Free()
 
 	if promiseVal == nil {
 		select {
 		case failCh <- fmt.Errorf("启动入口脚本失败: 空返回值"):
 		default:
 		}
-		return
+		return false
 	}
 	if promiseVal.IsException() {
-		err := ctx.Exception()
+		err := wr.ctx.Exception()
 		select {
 		case failCh <- fmt.Errorf("执行入口脚本失败: %w", err):
 		default:
 		}
 		promiseVal.Free()
-		return
+		return false
 	}
 
-	resVal := ctx.Await(promiseVal)
+	resVal := wr.ctx.Await(promiseVal)
 	promiseVal.Free()
 
 	if resVal.IsException() {
-		err := ctx.Exception()
+		err := wr.ctx.Exception()
 		select {
 		case failCh <- fmt.Errorf("脚本执行或回调崩溃: %w", err):
 		default:
 		}
 		resVal.Free()
-		return
+		return false
 	}
 	resVal.Free()
 
-	if e.netDebug {
-		e.logger.Info("脚本内部执行耗时分析", "scriptMs", time.Since(scriptStart).Milliseconds())
+	// 记录本次同步后的状态：若仅本 Worker 自身写入过缓存且未全局遮蔽，直接同步到 afterCacheVer 避免下次自我触发全量重载
+	wr.lastConfigVer = configVer
+	if e.store != nil {
+		afterCacheVer := e.store.CacheVersion()
+		if !globalNoCache && afterCacheVer == cacheVer+st.selfCacheWrites.Load() {
+			wr.lastCacheVer = afterCacheVer
+		} else {
+			wr.lastCacheVer = cacheVer
+		}
+	} else {
+		wr.lastCacheVer = cacheVer
 	}
+	if globalNoCache {
+		wr.dirtyResources = true
+	} else if reloadRes {
+		wr.dirtyResources = false
+	}
+
+	if e.netDebug {
+		e.logger.Info("脚本内部执行耗时分析", "scriptMs", time.Since(scriptStart).Milliseconds(), "reuseCount", wr.runCount)
+	}
+	return e.isSubStoreApp
 }
 
 func parseLoonResponse(metaJson string, bodyStr string) *LoonHTTPResponse {
@@ -1319,8 +1916,9 @@ func extractScriptDefaultUAs(src string) []string {
 
 func isResourceCacheKey(key string) bool {
 	return key == "sub-store-cached-resource" ||
+		key == "sub-store-cached-headers-resource" ||
 		key == "sub-store-cached-script-resource" ||
-		(strings.HasPrefix(key, "sub-store-cached-") && !strings.Contains(key, "custom-imm"))
+		(strings.HasPrefix(key, "sub-store-cached-") && !strings.Contains(key, "custom-"))
 }
 
 func hasNoCacheQueryParam(rawURL string) (global bool, paramURL string) {
@@ -1347,19 +1945,79 @@ func hasNoCacheQueryParam(rawURL string) (global bool, paramURL string) {
 }
 
 func extractCachedLogURLUA(msg string) (string, string, bool) {
-	idx := strings.Index(msg, "使用缓存:")
-	if idx < 0 {
-		return "", "", false
+	if idx := strings.Index(msg, "使用缓存:"); idx >= 0 {
+		rest := strings.TrimSpace(msg[idx+len("使用缓存:"):])
+		splitAt := -1
+		if jsonIdx := strings.Index(rest, ", {"); jsonIdx > 0 {
+			splitAt = jsonIdx
+		} else {
+			splitAt = strings.LastIndex(rest, ",")
+		}
+		if splitAt <= 0 {
+			return "", "", false
+		}
+		u := strings.TrimSpace(rest[:splitAt])
+		ua := strings.TrimSpace(rest[splitAt+1:])
+		if u == "" || ua == "" {
+			return "", "", false
+		}
+		return u, ua, true
 	}
-	rest := strings.TrimSpace(msg[idx+len("使用缓存:"):])
-	comma := strings.LastIndex(rest, ",")
-	if comma <= 0 {
-		return "", "", false
+
+	if strings.HasPrefix(msg, "Downloading...") {
+		var ua, u string
+		for line := range strings.SplitSeq(msg, "\n") {
+			line = strings.TrimSpace(line)
+			if v, ok := strings.CutPrefix(line, "User-Agent:"); ok {
+				ua = strings.TrimSpace(v)
+			} else if v, ok := strings.CutPrefix(line, "URL:"); ok {
+				u = strings.TrimSpace(v)
+			} else if strings.HasPrefix(line, "{") && ua == "" {
+				ua = line
+			}
+		}
+		if u != "" && ua != "" {
+			return u, ua, true
+		}
 	}
-	u := strings.TrimSpace(rest[:comma])
-	ua := strings.TrimSpace(rest[comma+1:])
-	if u == "" || ua == "" {
-		return "", "", false
+	return "", "", false
+}
+
+func extractSubStoreSourceTag(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
 	}
-	return u, ua, true
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	for i, seg := range parts {
+		switch seg {
+		case "download", "sub", "collection", "file", "artifact", "preview":
+			if i+1 < len(parts) {
+				last := parts[len(parts)-1]
+				if decoded, err := url.PathUnescape(last); err == nil && decoded != "" {
+					return decoded
+				}
+				return last
+			}
+		}
+	}
+	if u.Path != "" && u.Path != "/" {
+		if decoded, err := url.PathUnescape(u.Path); err == nil && decoded != "" {
+			return decoded
+		}
+		return u.Path
+	}
+	return ""
+}
+
+func renderPushTemplateURL(tpl, title, msg string) string {
+	base, query, hasQuery := strings.Cut(tpl, "?")
+	base = strings.ReplaceAll(base, "[推送标题]", url.PathEscape(title))
+	base = strings.ReplaceAll(base, "[推送内容]", url.PathEscape(msg))
+	if !hasQuery {
+		return base
+	}
+	query = strings.ReplaceAll(query, "[推送标题]", url.QueryEscape(title))
+	query = strings.ReplaceAll(query, "[推送内容]", url.QueryEscape(msg))
+	return base + "?" + query
 }

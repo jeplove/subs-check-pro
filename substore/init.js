@@ -1,7 +1,6 @@
 // sub_store\init.js
 // package substore
 
-
 // Web API Polyfill
 (function (g) {
     const _b64c = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -35,6 +34,11 @@
             str = String(str);
             const len = str.length;
             if (len === 0) return "";
+            if (len > 256 && typeof __go_b64_encode_latin1 === 'function') {
+                const res = __go_b64_encode_latin1(str);
+                if (typeof res === 'string') return res;
+                throw new Error("InvalidCharacterError: btoa failed");
+            }
             if (len > 256 && typeof __go_b64_encode === 'function') {
                 const u8 = new Uint8Array(len);
                 for (let i = 0; i < len; i++) {
@@ -76,6 +80,10 @@
         g.atob = function atob(b64) {
             b64 = String(b64);
             if (b64.length === 0) return "";
+            if (b64.length > 256 && typeof __go_b64_decode_latin1 === 'function') {
+                const s = __go_b64_decode_latin1(b64);
+                if (typeof s === 'string') return s;
+            }
             if (b64.length > 256 && typeof __go_b64_decode === 'function') {
                 const u8 = __go_b64_decode(b64);
                 if (u8 instanceof Uint8Array) return _bytesToLatin1(u8);
@@ -422,8 +430,21 @@
 // 缓存无状态 RegExp（不含 g/y 标志），消除 RegexFilter 在节点循环中重复编译同一正则的开销
 (function (g) {
     const OrigRegExp = g.RegExp;
-    const reCache = new Map();
-    let cacheCount = 0;
+    const rePlain = new Map();
+    const reI = new Map();
+    const reOther = new Map();
+    const MAX_PER_BUCKET = 512;
+
+    function getOrSet(map, key, pattern, f) {
+        let hit = map.get(key);
+        if (hit !== undefined) return hit;
+        hit = new OrigRegExp(pattern, f);
+        if (map.size >= MAX_PER_BUCKET) {
+            map.delete(map.keys().next().value);
+        }
+        map.set(key, hit);
+        return hit;
+    }
 
     function CachedRegExp(pattern, flags) {
         if (!new.target && pattern instanceof OrigRegExp && flags === undefined) {
@@ -431,25 +452,10 @@
         }
         if (typeof pattern === 'string') {
             const f = flags === undefined ? '' : String(flags);
+            if (f === '') return getOrSet(rePlain, pattern, pattern, f);
+            if (f === 'i') return getOrSet(reI, pattern, pattern, f);
             if (f.indexOf('g') === -1 && f.indexOf('y') === -1) {
-                let byFlag = reCache.get(f);
-                if (byFlag !== undefined) {
-                    const hit = byFlag.get(pattern);
-                    if (hit !== undefined) return hit;
-                } else {
-                    byFlag = new Map();
-                    reCache.set(f, byFlag);
-                }
-                const re = new OrigRegExp(pattern, f);
-                if (cacheCount >= 1024) {
-                    reCache.clear();
-                    cacheCount = 0;
-                    byFlag = new Map();
-                    reCache.set(f, byFlag);
-                }
-                byFlag.set(pattern, re);
-                cacheCount++;
-                return re;
+                return getOrSet(reOther, f + '\0' + pattern, pattern, f);
             }
         }
         return new OrigRegExp(pattern, flags);
@@ -460,7 +466,7 @@
     g.RegExp = CachedRegExp;
 })(globalThis);
 
-// 加速排序期间的正则重复匹配（惰性创建缓存 Map，避免非正则排序产生无谓对象分配）
+// 加速排序期间的正则重复匹配（仅在长数组排序期间临时挂载，其余时间保持原生 C 方法零包装开销）
 (function () {
     const _origSort = Array.prototype.sort;
     const _origTest = RegExp.prototype.test;
@@ -470,10 +476,7 @@
     let _regexTestCache = null;   // Map<RegExp, Map<string, boolean> | false>
     let _regexSearchCache = null; // Map<RegExp, Map<string, number> | false>
 
-    RegExp.prototype.test = function (str) {
-        if (_sortDepth === 0) {
-            return _origTest.call(this, str);
-        }
+    function _cachedTest(str) {
         if (_regexTestCache === null) {
             _regexTestCache = new Map();
         }
@@ -495,12 +498,9 @@
         hit = _origTest.call(this, s);
         m.set(s, hit);
         return hit;
-    };
+    }
 
-    String.prototype.search = function (regexp) {
-        if (_sortDepth === 0) {
-            return _origSearch.call(this, regexp);
-        }
+    function _cachedSearch(regexp) {
         if (_regexSearchCache === null) {
             _regexSearchCache = new Map();
         }
@@ -522,7 +522,7 @@
         hit = _origSearch.call(s, regexp);
         m.set(s, hit);
         return hit;
-    };
+    }
 
     Array.prototype.sort = function (compareFn) {
         if (typeof compareFn !== 'function' || this.length < 20) {
@@ -530,11 +530,17 @@
         }
         const isOuter = _sortDepth === 0;
         _sortDepth++;
+        if (isOuter) {
+            RegExp.prototype.test = _cachedTest;
+            String.prototype.search = _cachedSearch;
+        }
         try {
             return _origSort.call(this, compareFn);
         } finally {
             _sortDepth--;
             if (isOuter) {
+                RegExp.prototype.test = _origTest;
+                String.prototype.search = _origSearch;
                 _regexTestCache = null;
                 _regexSearchCache = null;
             }
@@ -550,11 +556,27 @@ var $argument = "";
 
 const $persistentStore = {
     read: function (key) {
+        if (typeof key === 'string' && key.startsWith('sub-store-cached-') && !key.includes('custom-')) {
+            globalThis.__last_rcache_key = key;
+        }
         const val = __ps_read(key);
         return val === undefined ? null : val;
     },
     write: function (val, key) {
         return __ps_write(val, key) !== false;
+    }
+};
+
+globalThis.__register_rcache = function (cacheObj) {
+    const key = globalThis.__last_rcache_key;
+    globalThis.__last_rcache_key = null;
+    if (!cacheObj) return;
+    if (key && !cacheObj._cacheKey) {
+        cacheObj._cacheKey = key;
+    }
+    const list = (globalThis.__substore_rcaches = globalThis.__substore_rcaches || []);
+    if (list.indexOf(cacheObj) === -1) {
+        list.push(cacheObj);
     }
 };
 
@@ -584,40 +606,45 @@ function __throttled_log(level) {
     }
     __log_cache.set(key, count);
 
-    if (count <= 3) {
+    if (count === 1) {
         __console_log(level, msg);
-    } else if (count === 4) {
-        __console_log(level, msg + " (⚠️ 该日志重复出现，已折叠隐藏...)");
+    } else if (count === 2) {
+        // 其实同一种报错只打印一次输出就够了
+        // __console_log(level, msg + " · 已折叠");
     }
 }
 
 const console = {
-    log: function () { __throttled_log("log", ...arguments); },
-    info: function () { __throttled_log("info", ...arguments); },
-    warn: function () { __throttled_log("warn", ...arguments); },
-    error: function () { __throttled_log("error", ...arguments); }
+    log: function (a) { arguments.length === 1 ? __throttled_log("log", a) : __throttled_log.apply(null, ["log"].concat(Array.prototype.slice.call(arguments))); },
+    info: function (a) { arguments.length === 1 ? __throttled_log("info", a) : __throttled_log.apply(null, ["info"].concat(Array.prototype.slice.call(arguments))); },
+    warn: function (a) { arguments.length === 1 ? __throttled_log("warn", a) : __throttled_log.apply(null, ["warn"].concat(Array.prototype.slice.call(arguments))); },
+    error: function (a) { arguments.length === 1 ? __throttled_log("error", a) : __throttled_log.apply(null, ["error"].concat(Array.prototype.slice.call(arguments))); }
 };
 
-// 仅在触发过 DoH AAAA->A 回退后才启用 answers 过滤兼容，同时保留标准 thisArg
+// 仅在真正触发过 DoH AAAA->A 回退后才启用 answers 过滤兼容，平时保持原生 C filter 零包装开销
 let __doh_fallback_used = false;
 const _originalFilter = Array.prototype.filter;
-Array.prototype.filter = function (fn, thisArg) {
-    if (__doh_fallback_used && this.length > 0) {
-        const first = this[0];
-        if (first !== null && typeof first === 'object' && first.type !== undefined && (first.data !== undefined || first.value !== undefined)) {
-            const strictRes = _originalFilter.call(this, fn, thisArg);
-            if (strictRes.length > 0) return strictRes;
-            const fnStr = String(fn);
-            if (fnStr.indexOf('.type') !== -1 && fnStr.indexOf('===') !== -1) {
-                return _originalFilter.call(this, function (i) {
-                    return i && (i.type === 'A' || i.type === 1 || i.type === 'AAAA' || i.type === 28);
-                });
+function __enableDohFilterCompat() {
+    if (__doh_fallback_used) return;
+    __doh_fallback_used = true;
+    Array.prototype.filter = function (fn, thisArg) {
+        if (this.length > 0) {
+            const first = this[0];
+            if (first !== null && typeof first === 'object' && first.type !== undefined && (first.data !== undefined || first.value !== undefined)) {
+                const strictRes = _originalFilter.call(this, fn, thisArg);
+                if (strictRes.length > 0) return strictRes;
+                const fnStr = String(fn);
+                if (fnStr.indexOf('.type') !== -1 && fnStr.indexOf('===') !== -1) {
+                    return _originalFilter.call(this, function (i) {
+                        return i && (i.type === 'A' || i.type === 1 || i.type === 'AAAA' || i.type === 28);
+                    });
+                }
+                return strictRes;
             }
-            return strictRes;
         }
-    }
-    return _originalFilter.call(this, fn, thisArg);
-};
+        return _originalFilter.call(this, fn, thisArg);
+    };
+}
 
 // JS 侧的无损二进制/Base64转换器
 const _b64chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -702,6 +729,14 @@ function __uint8array_to_base64(u8) {
     return out.join("");
 }
 
+function _bodyToString(body) {
+    if (typeof body === 'string') return body;
+    if (!body) return '';
+    if (typeof Buffer !== 'undefined') return Buffer.from(body).toString();
+    if (body instanceof Uint8Array && typeof TextDecoder !== 'undefined') return new TextDecoder().decode(body);
+    return String.fromCharCode.apply(null, body);
+}
+
 const $httpClient = {};
 const __http_callbacks = {};
 let __http_req_id = 0;
@@ -721,13 +756,34 @@ let __http_req_id = 0;
 
         const reqId = "req_" + (++__http_req_id);
         const originalCallback = callback;
+        const isTencentUrl = typeof req.url === 'string' && req.url.indexOf('119.28.28.28/d') !== -1;
+
+        // 防止 Tencent HTTPDNS 返回 401/空包/";"/"0" 时，Sub-Store 把 "".split(";") 当作有效 IP 导致 node.server 被置空
+        const safeOriginalCallback = isTencentUrl
+            ? function (err, resp, body) {
+                if (!err && resp) {
+                    if (resp.status >= 400 || !body) {
+                        if (originalCallback) originalCallback("Tencent DNS HTTP " + (resp.status || 0), resp, body);
+                        return;
+                    }
+                    const strBody = _bodyToString(body);
+                    const validIps = strBody.split(';').map(i => i.split(',')[0].trim()).filter(i => i && i !== '0');
+                    if (validIps.length === 0) {
+                        if (originalCallback) originalCallback("Tencent DNS empty answer", resp, body);
+                        return;
+                    }
+                }
+                if (originalCallback) originalCallback(err, resp, body);
+            }
+            : originalCallback;
+
         let isDoH = false, isAAAA = false, isJSONDoH = false;
         let queryBuf = null;
 
         // 探测 Ali / Tencent 的 JSON DoH 请求格式
         if (req.url && req.url.indexOf('223.6.6.6/resolve') !== -1 && req.url.indexOf('type=AAAA') !== -1) {
             isJSONDoH = 'ali';
-        } else if (req.url && req.url.indexOf('119.28.28.28/d') !== -1 && req.url.indexOf('type=AAAA') !== -1) {
+        } else if (isTencentUrl && req.url.indexOf('type=AAAA') !== -1) {
             isJSONDoH = 'tencent';
         } else {
             const accept = req.headers && (req.headers['accept'] || req.headers['Accept']);
@@ -771,28 +827,40 @@ let __http_req_id = 0;
         if ((isDoH && isAAAA) || isJSONDoH) {
             callback = function (err, resp, body) {
                 let needsFallback = false;
-                if (!err && resp && body) {
+                if (!err && resp) {
                     if (isJSONDoH === 'ali') {
-                        const strBody = typeof body === 'string' ? body : (typeof Buffer !== 'undefined' ? Buffer.from(body).toString() : String.fromCharCode.apply(null, body));
-                        try {
-                            const arr = JSON.parse(strBody);
-                            if (!Array.isArray(arr) || arr.length === 0) needsFallback = true;
-                        } catch (e) { }
+                        if (resp.status >= 400 || !body) {
+                            needsFallback = true;
+                        } else {
+                            const strBody = _bodyToString(body);
+                            try {
+                                const arr = JSON.parse(strBody);
+                                if (!Array.isArray(arr) || arr.length === 0) needsFallback = true;
+                            } catch (e) { needsFallback = true; }
+                        }
                     } else if (isJSONDoH === 'tencent') {
-                        const strBody = typeof body === 'string' ? body : (typeof Buffer !== 'undefined' ? Buffer.from(body).toString() : String.fromCharCode.apply(null, body));
-                        const arr = strBody.split(';').map(i => i.split(',')[0]).filter(i => i && i !== '0');
-                        if (arr.length === 0) needsFallback = true;
+                        if (resp.status >= 400 || !body) {
+                            needsFallback = true;
+                        } else {
+                            const strBody = _bodyToString(body);
+                            const arr = strBody.split(';').map(i => i.split(',')[0].trim()).filter(i => i && i !== '0');
+                            if (arr.length === 0) needsFallback = true;
+                        }
                     } else if (isDoH && isAAAA) {
-                        const u8 = (body instanceof Uint8Array) ? body : ((typeof Buffer !== 'undefined' && Buffer.isBuffer(body)) ? new Uint8Array(body.buffer, body.byteOffset, body.byteLength) : null);
-                        if (u8 && u8.length >= 12) {
-                            const ancount = (u8[6] << 8) | u8[7];
-                            if (ancount === 0) needsFallback = true;
+                        if (resp.status >= 400) {
+                            needsFallback = true;
+                        } else if (body) {
+                            const u8 = (body instanceof Uint8Array) ? body : ((typeof Buffer !== 'undefined' && Buffer.isBuffer(body)) ? new Uint8Array(body.buffer, body.byteOffset, body.byteLength) : null);
+                            if (u8 && u8.length >= 12) {
+                                const ancount = (u8[6] << 8) | u8[7];
+                                if (ancount === 0) needsFallback = true;
+                            }
                         }
                     }
                 }
 
-                if (needsFallback && originalCallback) {
-                    __doh_fallback_used = true;
+                if (needsFallback && safeOriginalCallback) {
+                    __enableDohFilterCompat();
                     const newReq = Object.assign({}, req);
                     let fallbackRawBody = null;
                     if (isJSONDoH) {
@@ -824,7 +892,7 @@ let __http_req_id = 0;
                     }
 
                     const fallbackReqId = "req_" + (++__http_req_id);
-                    __http_callbacks[fallbackReqId] = originalCallback;
+                    __http_callbacks[fallbackReqId] = safeOriginalCallback;
                     if (fallbackRawBody) {
                         __go_http_request_async(dohMethod, JSON.stringify(newReq), fallbackReqId, fallbackRawBody);
                     } else {
@@ -833,8 +901,10 @@ let __http_req_id = 0;
                     return;
                 }
 
-                if (originalCallback) originalCallback(err, resp, body);
+                if (safeOriginalCallback) safeOriginalCallback(err, resp, body);
             };
+        } else {
+            callback = safeOriginalCallback;
         }
 
         if (callback) { __http_callbacks[reqId] = callback; }
@@ -919,6 +989,184 @@ globalThis.__fire_timer = function (id) {
     }
 };
 
+// Go 原生 YAML / Clash Preprocessor / JSON5 快路径包装
+globalThis.__wrap_yaml = function (orig) {
+    if (!orig) return orig;
+    const canGoParse = (s, opts) => {
+        if (typeof s !== 'string') return false;
+        if (!opts) return true;
+        if (typeof opts === 'function') return false;
+        if (opts.intAsBigInt || opts.mapAsMap || opts.keepSourceTokens || opts.customTags || opts.schema) return false;
+        return true;
+    };
+    const canGoDump = (obj, opts) => {
+        if (obj === undefined || typeof obj === 'function') return false;
+        if (!opts) return true;
+        if (typeof opts !== 'object') return false;
+        if (opts.replacer || opts.sortKeys || opts.forceQuotes || opts.noRefs === false || opts.styles) return false;
+        if (opts.flowLevel !== undefined && opts.flowLevel !== -1 && opts.flowLevel !== 0) return false;
+        if (opts.quotingType !== undefined && opts.quotingType !== "'" && opts.quotingType !== '"') return false;
+        return true;
+    };
+
+    const fastLoad = function (s, opts) {
+        if (typeof __go_yaml_to_json === 'function' && canGoParse(s, opts)) {
+            const jsonStr = __go_yaml_to_json(s);
+            if (jsonStr && jsonStr.length > 0) {
+                try { return JSON.parse(jsonStr); } catch (_) { }
+            }
+        }
+        return orig.safeLoad(s, opts);
+    };
+    const fastDump = function (obj, opts) {
+        if (typeof __go_json_to_yaml === 'function' && canGoDump(obj, opts)) {
+            try {
+                let goOptsJson = "";
+                if (opts && typeof opts === 'object') {
+                    const goOpts = {};
+                    if (typeof opts.indent === 'number') goOpts.indent = opts.indent;
+                    if (typeof opts.noArrayIndent === 'boolean') goOpts.indentSequence = !opts.noArrayIndent;
+                    if (opts.quotingType === "'") goOpts.useSingleQuote = true;
+                    else if (opts.quotingType === '"') goOpts.useSingleQuote = false;
+                    if (opts.flowLevel === 0) goOpts.flow = true;
+                    goOptsJson = JSON.stringify(goOpts);
+                }
+                const yamlStr = __go_json_to_yaml(JSON.stringify(obj), goOptsJson);
+                if (yamlStr && yamlStr.length > 0) return yamlStr;
+            } catch (_) { }
+        }
+        return orig.safeDump(obj, opts);
+    };
+
+    return {
+        safeLoad: fastLoad,
+        load: fastLoad,
+        parse: fastLoad,
+        safeDump: fastDump,
+        dump: fastDump,
+        stringify: fastDump
+    };
+};
+
+globalThis.__wrap_clash_pre = function (orig) {
+    let lastRaw = null;
+    let lastLines = null;
+
+    globalThis.__clear_clash_pre_cache = function () {
+        lastRaw = null;
+        lastLines = null;
+    };
+
+    function formatLines(lines, includeProxies) {
+        if (!includeProxies) return lines;
+        if (!lines) return 'proxies:\n';
+        const trimmed = lines.endsWith('\n') ? lines.slice(0, -1) : lines;
+        if (!trimmed) return 'proxies:\n';
+        return 'proxies:\n  - ' + trimmed.replace(/\n/g, '\n  - ') + '\n';
+    }
+
+    return {
+        name: orig.name,
+        test: function (raw) {
+            if (typeof raw !== 'string' || raw.indexOf('proxies') === -1) {
+                lastRaw = null;
+                lastLines = null;
+                return false;
+            }
+            if (typeof __go_clash_extract_proxy_lines === 'function') {
+                const res = __go_clash_extract_proxy_lines(raw);
+                if (res === '0') {
+                    lastRaw = null;
+                    lastLines = null;
+                    return false;
+                }
+                if (res && res.charCodeAt(0) === 49) {
+                    lastRaw = raw;
+                    lastLines = res.slice(2);
+                    return true;
+                }
+            }
+            lastRaw = null;
+            lastLines = null;
+            return orig.test(raw);
+        },
+        parse: function (raw, includeProxies, match) {
+            if (lastRaw === raw && typeof lastLines === 'string') {
+                const lines = lastLines;
+                lastRaw = null;
+                lastLines = null;
+                return formatLines(lines, includeProxies);
+            }
+            lastRaw = null;
+            lastLines = null;
+            if (typeof __go_clash_extract_proxy_lines === 'function') {
+                const res = __go_clash_extract_proxy_lines(raw);
+                if (res && res.charCodeAt(0) === 49) {
+                    return formatLines(res.slice(2), includeProxies);
+                }
+            }
+            return orig.parse(raw, includeProxies, match);
+        }
+    };
+};
+
+globalThis.__wrap_json5 = function (orig) {
+    globalThis.__clear_json5_cache = function () { };
+    return {
+        parse: function (str, reviver) {
+            if (!reviver && typeof str === 'string') {
+                const trimmed = str.trimStart();
+                if (trimmed.charCodeAt(0) === 123 || trimmed.charCodeAt(0) === 91) {
+                    try {
+                        return JSON.parse(str);
+                    } catch (_) { }
+                }
+            }
+            return orig.parse(str, reviver);
+        },
+        stringify: orig.stringify
+    };
+};
+
+globalThis.__go_needs_short_id_norm = function (raw) {
+    if (/&\S+\s+['"]?short-id['"]?/.test(raw)) return true;
+    for (let idx = raw.indexOf('short-id'); idx !== -1; idx = raw.indexOf('short-id', idx + 8)) {
+        let i = idx + 8;
+        if (raw[i] === '"' || raw[i] === "'") i++;
+        while (i < raw.length && (raw[i] === ' ' || raw[i] === '\t')) i++;
+        if (raw[i] !== ':') continue;
+        i++;
+        while (i < raw.length && (raw[i] === ' ' || raw[i] === '\t')) i++;
+        if (i >= raw.length || raw[i] === '\r' || raw[i] === '\n') return true;
+        const quote = raw[i];
+        if (quote === '"' || quote === "'") {
+            let j = i + 1, closed = false;
+            while (j < raw.length && raw[j] !== '\r' && raw[j] !== '\n') {
+                if (quote === '"' && raw[j] === '\\') { j += 2; continue; }
+                if (quote === "'" && raw[j] === "'" && raw[j + 1] === "'") { j += 2; continue; }
+                if (raw[j] === quote) { closed = true; j++; break; }
+                j++;
+            }
+            if (!closed) return true;
+            while (j < raw.length && (raw[j] === ' ' || raw[j] === '\t')) j++;
+            if (j < raw.length && raw[j] !== ',' && raw[j] !== '}' && raw[j] !== '\r' && raw[j] !== '\n' && raw[j] !== '#') return true;
+            continue;
+        }
+        let j = i;
+        while (j < raw.length) {
+            const ch = raw[j];
+            if (ch === ',' || ch === '}' || ch === '\r' || ch === '\n' || ch === '#') break;
+            j++;
+        }
+        const val = raw.slice(i, j).trim();
+        if (val === 'null' || val === '~') continue;
+        if (!val || !/^[0-9a-fA-F]+$/.test(val) || /^[0-9]+$/.test(val) || /^0[xXbBoO]/.test(val) || /^[0-9]+[eE][0-9]+$/.test(val)) {
+            return true;
+        }
+    }
+    return false;
+};
+
 // 在 JS 侧剥离巨型 Body 绕过 JSON 序列化
 const $done = function (val) {
     let bodyStr = undefined;
@@ -941,28 +1189,112 @@ const $done = function (val) {
     }
 };
 
-function __start_sub_store(reqJson, argStr) {
+let __substore_run_seq = 0;
+
+function __reload_substore_caches(reloadMain, reloadResources, clearDlCache) {
+    __substore_run_seq++;
+    if (reloadMain && globalThis.__substore_R && typeof globalThis.__substore_R.initCache === 'function') {
+        globalThis.__substore_R.initCache();
+    }
+    if ((reloadResources || clearDlCache) && globalThis.__substore_dlCache && typeof globalThis.__substore_dlCache.clear === 'function') {
+        globalThis.__substore_dlCache.clear();
+    }
+    const caches = globalThis.__substore_rcaches;
+    if (reloadResources && Array.isArray(caches)) {
+        for (let i = 0; i < caches.length; i++) {
+            const c = caches[i];
+            const k = c && c._cacheKey;
+            if (c && k) {
+                try {
+                    const raw = $persistentStore.read(k);
+                    c.resourceCache = raw ? JSON.parse(raw) : {};
+                } catch (_) {
+                    c.resourceCache = {};
+                }
+            }
+        }
+        globalThis.__last_rcache_key = null;
+    }
+    // 每 20 次请求或重载时清理过期缓存，避免常驻 Worker 长期运行导致 cacheData 和 JS 内存膨胀
+    if ((__substore_run_seq % 20 === 0 || reloadResources) && Array.isArray(caches)) {
+        for (let i = 0; i < caches.length; i++) {
+            const c = caches[i];
+            if (c && typeof c._cleanup === 'function') {
+                try { c._cleanup(); } catch (_) { }
+            }
+        }
+    }
+}
+
+function __dispatch_sub_store(reqJson, argStr, reloadMain, reloadResources, clearDlCache) {
     return new Promise((resolve, reject) => {
+        for (const k in __http_callbacks) delete __http_callbacks[k];
+        __http_req_id = 0;
+        __log_cache.clear();
+        if (globalThis.__substore_dlCache && typeof globalThis.__substore_dlCache.clear === 'function') {
+            globalThis.__substore_dlCache.clear();
+        }
+        if (__doh_fallback_used) {
+            Array.prototype.filter = _originalFilter;
+            __doh_fallback_used = false;
+        }
+        for (const id in globalThis.__timers) {
+            clearTimeout(id);
+        }
+
+        const cleanupDispatchState = () => {
+            clearTimeout(timeoutId);
+            $request = {};
+            $argument = "";
+            __log_cache.clear();
+            if (__doh_fallback_used) {
+                Array.prototype.filter = _originalFilter;
+                __doh_fallback_used = false;
+            }
+            if (globalThis.__substore_dlCache && typeof globalThis.__substore_dlCache.clear === 'function') {
+                globalThis.__substore_dlCache.clear();
+            }
+            if (typeof globalThis.__clear_clash_pre_cache === 'function') {
+                globalThis.__clear_clash_pre_cache();
+            }
+            if (typeof globalThis.__clear_json5_cache === 'function') {
+                globalThis.__clear_json5_cache();
+            }
+        };
         const timeoutId = setTimeout(() => {
+            cleanupDispatchState();
             reject(new Error("Sub-Store script timeout inside QuickJS"));
         }, 179000);
         globalThis.__resolve_done = function () {
-            clearTimeout(timeoutId);
+            cleanupDispatchState();
             resolve();
         };
         globalThis.__reject_done = function (reason) {
-            clearTimeout(timeoutId);
+            cleanupDispatchState();
             reject(new Error(reason || "Sub-Store script aborted"));
         };
         try {
             $request = JSON.parse(reqJson);
+            if (!$request.headers || typeof $request.headers !== 'object') $request.headers = {};
             $argument = argStr;
-            __run_sub_store_script();
+            if (typeof globalThis.__substore_dispatch === 'function') {
+                __reload_substore_caches(reloadMain, reloadResources, clearDlCache);
+                globalThis.__substore_dispatch($request);
+            } else {
+                __run_sub_store_script();
+            }
         } catch (e) {
-            clearTimeout(timeoutId);
+            cleanupDispatchState();
+            if (e && typeof e === 'object' && e.stack && typeof e.message === 'string') {
+                e.message = e.message + '\n' + e.stack;
+            }
             reject(e);
         }
     });
+}
+
+function __start_sub_store(reqJson, argStr) {
+    return __dispatch_sub_store(reqJson, argStr, false, false, false);
 }
 
 function __abort_done(reason) {
